@@ -1,0 +1,50 @@
+#!/usr/bin/expect -f
+set timeout 15
+log_user 0
+
+proc fail {msg} {
+    puts $msg
+    exit 1
+}
+
+proc wait_attach_state {want} {
+    set script [format {db="$XDG_DATA_HOME/recall/recall.db"; deadline=$((SECONDS + 12)); got=""; while [ "$SECONDS" -lt "$deadline" ]; do got=$(sqlite3 "$db" "SELECT session_name FROM attach_state WHERE host = 'local-a' ORDER BY updated_at DESC LIMIT 1;" 2>/dev/null || true); [ "$got" = "%s" ] && exit 0; sleep 1; done; echo "attach_state=$got" >&2; exit 1} $want]
+    if {[catch {exec bash -lc $script} out]} {
+        fail "attach state did not update to $want: $out"
+    }
+}
+
+proc wait_client_session {want} {
+    set script [format {deadline=$((SECONDS + 12)); out=""; while [ "$SECONDS" -lt "$deadline" ]; do out=$(tmux -L recall-e2e-a list-clients -F "#{client_session}" 2>/dev/null || true); printf '%%s\n' "$out" | grep -qx "%s" && exit 0; sleep 1; done; echo "$out" >&2; exit 1} $want]
+    if {[catch {exec bash -lc $script} out]} {
+        fail "client did not attach to $want: $out"
+    }
+}
+
+proc wait_child {} {
+    catch wait result
+    set exit_code [lindex $result 3]
+    if {$exit_code != 0} {
+        fail "recall select exited with $exit_code"
+    }
+}
+
+spawn recall select --fallback local-a:alpha
+after 300
+send "\033"
+after 700
+send "\002:"
+after 200
+send "new-session -s gamma\r"
+wait_attach_state gamma
+send "\002d"
+expect eof
+wait_child
+
+spawn recall select --fallback local-a:gamma
+after 300
+send "\033"
+wait_client_session gamma
+send "\002d"
+expect eof
+wait_child

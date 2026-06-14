@@ -1,0 +1,19 @@
+[
+  { "id": "local-a", "kind": "local", "server_opts": ["-L", "recall-e2e-a"] },
+  { "id": "local-b", "kind": "local", "server_opts": ["-L", "recall-e2e-b"] },
+  {
+    "id": "ssh-c",
+    "kind": "ssh",
+    "target": "root@127.0.0.1",
+    "ssh_opts": [
+      "-p", "2222",
+      "-i", "/tmp/recall-e2e/ssh/id_ed25519",
+      "-o", "BatchMode=yes",
+      "-o", "StrictHostKeyChecking=no",
+      "-o", "UserKnownHostsFile=/dev/null",
+      "-o", "LogLevel=ERROR"
+    ],
+    "server_opts": ["-L", "recall-e2e-ssh"]
+  },
+  { "id": "offline", "kind": "local", "server_opts": ["-S", "/tmp/recall-e2e/missing/socket"] }
+]

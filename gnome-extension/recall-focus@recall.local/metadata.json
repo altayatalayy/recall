@@ -1,0 +1,7 @@
+{
+  "uuid": "recall-focus@recall.local",
+  "name": "Recall Focus",
+  "description": "Exposes the focused window's PID over D-Bus (org.recall.Focus) so recall-hotkey can act on the terminal you are looking at, even on Wayland where no focus CLI exists.",
+  "shell-version": ["46", "50"],
+  "session-modes": ["user"]
+}
