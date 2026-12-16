@@ -603,13 +603,15 @@ test_archived_restore() {
   say "archived restore"
   write_hosts_fixture drop-b
   eventually "local-a was not available before archive restore" list_contains_all "[local-a] alpha"
-  tmux -L recall-e2e-a new-session -d -s archived
-  eventually "archived source session was not persisted" list_contains_all "[local-a] archived"
-  tmux -L recall-e2e-a kill-session -t archived
-  tmux -L recall-e2e-a has-session -t archived 2>/dev/null && fail "archived fixture session was not killed"
+  # `recall` is intentionally a prefix of the hidden `recall-monitor` session.
+  # Bare tmux targets prefix-match, so this locks down exact user-session targeting.
+  tmux -L recall-e2e-a new-session -d -s recall
+  eventually "archived source session was not persisted" list_contains_all "[local-a] recall"
+  tmux -L recall-e2e-a kill-session -t '=recall'
+  tmux -L recall-e2e-a has-session -t '=recall' 2>/dev/null && fail "archived fixture session was not killed"
 
   expect -f /etc/recall/restore_archived.expect || fail "archived fallback restore failed"
-  tmux -L recall-e2e-a has-session -t archived || fail "archived session was not restored"
+  tmux -L recall-e2e-a has-session -t '=recall' || fail "archived session was not restored"
 }
 
 test_attach_flows() {

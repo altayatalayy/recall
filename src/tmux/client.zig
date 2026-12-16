@@ -9,6 +9,28 @@ const shellQuote = @import("transport.zig").shellQuote;
 /// listing here, never shown to the user or persisted.
 pub const monitor_session_name = "recall-monitor";
 
+/// Force tmux to resolve a session name exactly. Bare tmux targets also match a
+/// unique name prefix, so an absent user session named `recall` would otherwise
+/// resolve to the daemon's `recall-monitor` session.
+fn exactSessionTarget(alloc: std.mem.Allocator, session: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "={s}", .{session});
+}
+
+/// Exact session component for commands whose `-t` accepts a window/pane target.
+/// The trailing colon makes tmux parse `=name` as the session component (a bare
+/// `=` is also the special mouse target in the window/pane grammar).
+fn exactCurrentWindowTarget(alloc: std.mem.Allocator, session: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "={s}:", .{session});
+}
+
+fn exactWindowTarget(alloc: std.mem.Allocator, session: []const u8, window: u32) ![]u8 {
+    return std.fmt.allocPrint(alloc, "={s}:{d}", .{ session, window });
+}
+
+fn exactPaneTarget(alloc: std.mem.Allocator, session: []const u8, window: u32, pane: u32) ![]u8 {
+    return std.fmt.allocPrint(alloc, "={s}:{d}.{d}", .{ session, window, pane });
+}
+
 pub fn runTmuxServerCmd(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     var res = try proc.runStatus(alloc, io, argv);
     defer res.deinit(alloc);
@@ -25,7 +47,9 @@ pub fn detachSessionClientsQuiet(
     transport: *const Transport,
     session: []const u8,
 ) void {
-    var cmd = transport.build(alloc, &.{ "detach-client", "-s", session }, false) catch return;
+    const target = exactSessionTarget(alloc, session) catch return;
+    defer alloc.free(target);
+    var cmd = transport.build(alloc, &.{ "detach-client", "-s", target }, false) catch return;
     defer cmd.deinit(alloc);
     var res = proc.runStatus(alloc, io, cmd.argv) catch return;
     res.deinit(alloc);
@@ -290,7 +314,9 @@ pub fn discoverDetachSequenceWithKey(
     session: []const u8,
     detach: []const u8,
 ) !DetachSequence {
-    var prefix_cmd = try transport.build(alloc, &.{ "show-options", "-Aqv", "-t", session, "prefix" }, false);
+    const target = try exactCurrentWindowTarget(alloc, session);
+    defer alloc.free(target);
+    var prefix_cmd = try transport.build(alloc, &.{ "show-options", "-Aqv", "-t", target, "prefix" }, false);
     defer prefix_cmd.deinit(alloc);
     const prefix_raw = try runQuery(alloc, io, prefix_cmd.argv);
     defer alloc.free(prefix_raw);
@@ -521,7 +547,9 @@ pub fn hasSession(
     transport: *const Transport,
     name: []const u8,
 ) !bool {
-    var cmd = try transport.build(alloc, &.{ "has-session", "-t", name }, false);
+    const target = try exactSessionTarget(alloc, name);
+    defer alloc.free(target);
+    var cmd = try transport.build(alloc, &.{ "has-session", "-t", target }, false);
     defer cmd.deinit(alloc);
 
     var res = try proc.capture(alloc, io, cmd.argv);
@@ -543,7 +571,9 @@ pub fn attach(
     inside_tmux: bool,
 ) !void {
     if (inside_tmux) {
-        var cmd = try transport.build(alloc, &.{ "switch-client", "-t", name }, false);
+        const target = try exactSessionTarget(alloc, name);
+        defer alloc.free(target);
+        var cmd = try transport.build(alloc, &.{ "switch-client", "-t", target }, false);
         defer cmd.deinit(alloc);
         return runTmuxServerCmd(alloc, io, cmd.argv);
     }
@@ -561,7 +591,9 @@ pub fn spawnAttach(
     transport: *const Transport,
     name: []const u8,
 ) !std.process.Child {
-    var cmd = try transport.build(alloc, &.{ "attach-session", "-t", name }, true);
+    const target = try exactSessionTarget(alloc, name);
+    defer alloc.free(target);
+    var cmd = try transport.build(alloc, &.{ "attach-session", "-t", target }, true);
     defer cmd.deinit(alloc);
     return std.process.spawn(io, .{ .argv = cmd.argv });
 }
@@ -612,7 +644,9 @@ fn killSessionQuiet(
     transport: *const Transport,
     name: []const u8,
 ) void {
-    var cmd = transport.build(alloc, &.{ "kill-session", "-t", name }, false) catch return;
+    const target = exactSessionTarget(alloc, name) catch return;
+    defer alloc.free(target);
+    var cmd = transport.build(alloc, &.{ "kill-session", "-t", target }, false) catch return;
     defer cmd.deinit(alloc);
     var res = proc.runStatus(alloc, io, cmd.argv) catch return;
     res.deinit(alloc);
@@ -651,11 +685,13 @@ pub fn restoreSession(
     }
 
     const win_count = session.windows.count();
+    const new_window_target = try exactCurrentWindowTarget(alloc, name);
+    defer alloc.free(new_window_target);
     if (win_count > 1) {
-        for (0..win_count - 1) |_| try runTail(alloc, io, transport, &.{ "new-window", "-d", "-t", name });
+        for (0..win_count - 1) |_| try runTail(alloc, io, transport, &.{ "new-window", "-d", "-t", new_window_target });
     }
 
-    const active_window_target = try std.fmt.allocPrint(alloc, "{s}:{d}", .{ name, session.active_window_index });
+    const active_window_target = try exactWindowTarget(alloc, name, session.active_window_index);
     defer alloc.free(active_window_target);
     try runTail(alloc, io, transport, &.{ "select-window", "-t", active_window_target });
 
@@ -664,7 +700,7 @@ pub fn restoreSession(
         const wi = entry.key_ptr.*;
         const window = entry.value_ptr;
 
-        const window_target = try std.fmt.allocPrint(alloc, "{s}:{d}", .{ name, wi });
+        const window_target = try exactWindowTarget(alloc, name, wi);
         defer alloc.free(window_target);
 
         try runTail(alloc, io, transport, &.{ "rename-window", "-t", window_target, window.name });
@@ -679,7 +715,7 @@ pub fn restoreSession(
 
         try runTail(alloc, io, transport, &.{ "select-layout", "-t", window_target, window.layout });
 
-        const active_pane_target = try std.fmt.allocPrint(alloc, "{s}:{d}.{d}", .{ name, wi, window.active_pane_index });
+        const active_pane_target = try exactPaneTarget(alloc, name, wi, window.active_pane_index);
         defer alloc.free(active_pane_target);
         try runTail(alloc, io, transport, &.{ "select-pane", "-t", active_pane_target });
 
@@ -689,7 +725,7 @@ pub fn restoreSession(
 
         var pane_it = window.panes.iterator();
         while (pane_it.next()) |pe| {
-            const pane_target = try std.fmt.allocPrint(alloc, "{s}:{d}.{d}", .{ name, wi, pe.key_ptr.* });
+            const pane_target = try exactPaneTarget(alloc, name, wi, pe.key_ptr.*);
             defer alloc.free(pane_target);
             // Inner single-quoting for the *pane's* shell; ssh adds a second layer
             // for the remote login shell inside transport.build (see transport.zig).
@@ -737,6 +773,20 @@ test "getSessionSnapshot deduplicates live sessions from pane output" {
     const session = snapshot.state.sessions.getPtr("main") orelse return error.TestUnexpectedResult;
     const window = session.windows.getPtr(0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), window.panes.count());
+}
+
+test "hasSession does not prefix-match the monitor session" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    try testutil.start(alloc, io);
+    defer testutil.killServer(alloc, io);
+    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", monitor_session_name });
+
+    try std.testing.expect(try hasSession(alloc, io, &testutil.transport, monitor_session_name));
+    try std.testing.expect(!try hasSession(alloc, io, &testutil.transport, "recall"));
+
+    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "recall" });
+    try std.testing.expect(try hasSession(alloc, io, &testutil.transport, "recall"));
 }
 
 test "activeSessionFromClients skips monitor clients" {

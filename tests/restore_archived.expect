@@ -1,7 +1,7 @@
 #!/usr/bin/expect -f
 set timeout 15
 log_user 0
-spawn recall select --fallback local-a:archived
+spawn recall select --fallback local-a:recall
 after 300
 send "\033"
 after 1000
