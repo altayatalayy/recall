@@ -1,5 +1,6 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
+const c = sqlite.c;
 
 const common_db = @import("common/db.zig");
 const candidates = @import("tui/candidates.zig");
@@ -232,13 +233,13 @@ const SqlTrace = struct {
     statements: usize = 0,
 };
 
-fn enableTrace(db: *c.sqlite3, trace: *SqlTrace) !void {
-    const rc = c.sqlite3_trace_v2(db, c.SQLITE_TRACE_STMT, traceCallback, trace);
+fn enableTrace(db: *sqlite.Db, trace: *SqlTrace) !void {
+    const rc = c.sqlite3_trace_v2(db.db, c.SQLITE_TRACE_STMT, traceCallback, trace);
     if (rc != c.SQLITE_OK) return error.SqliteTraceFailed;
 }
 
-fn disableTrace(db: *c.sqlite3) void {
-    _ = c.sqlite3_trace_v2(db, 0, null, null);
+fn disableTrace(db: *sqlite.Db) void {
+    _ = c.sqlite3_trace_v2(db.db, 0, null, null);
 }
 
 fn traceCallback(mask: c_uint, ctx: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
@@ -250,8 +251,9 @@ fn traceCallback(mask: c_uint, ctx: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque)
 }
 
 fn runCandidateBuild(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
-    const db = try common_db.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try common_db.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
     try seedCandidateDb(backing, db);
 
     var trace: SqlTrace = .{};
@@ -290,7 +292,7 @@ fn runCandidateBuild(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer
 fn benchCandidateBuild(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     hosts: []const Transport,
     iterations: usize,
 ) !usize {
@@ -303,7 +305,7 @@ fn benchCandidateBuild(
     return total;
 }
 
-fn seedCandidateDb(alloc: std.mem.Allocator, db: *c.sqlite3) !void {
+fn seedCandidateDb(alloc: std.mem.Allocator, db: *sqlite.Db) !void {
     var session = try sampleSession(alloc);
     defer session.deinit(alloc);
 

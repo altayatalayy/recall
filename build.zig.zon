@@ -1,18 +1,25 @@
 .{
-    .name = .zig_test,
-    .version = "0.16.0",
+    .name = .recall,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .fzy = .{
-            .url = "https://github.com/jhawthorn/fzy/archive/refs/tags/v1.1.tar.gz",
+            .url = "https://codeload.github.com/jhawthorn/fzy/tar.gz/refs/tags/v1.1",
             .hash = "N-V-__8AAC_-AgCxdjvZjArHSIzCFS4-HsYyj_x3sbWjaHtV",
         },
+        .sqlite = .{
+            .url = "https://codeload.github.com/vrischmann/zig-sqlite/tar.gz/1eba1e490629897e71dc3a23aad6fe9a319e0c82",
+            .hash = "sqlite-3.48.0-F2R_azOoDgB4eu7BHE5c8WtBnKufFQnhD1xqD5TgTxg4",
+        },
         .tui = .{
-            .path = "../../../personal/zig-tui",
+            .url = "https://codeload.github.com/altayatalayy/zig-tui/tar.gz/d8e2a1241e4a8e6ba52c3d5ae7146f67d4c37c3d",
+            .hash = "zig_tui-0.1.0-WpXjJeviAADtw6cA0sX6jaXI9S1vDbWZ3TRB6RC0hZBW",
         },
         .zig_cli = .{
-            .path = "../../../personal/zig-cli",
+            .url = "https://codeload.github.com/altayatalayy/zig-cli/tar.gz/2ce665a51427e6434f18e71ba504d7bd106b8e63",
+            .hash = "zig_cli-0.1.0-ezGa-0juAADZjnzlbPPmaHDwks9XUgB-glRDi3sdMczE",
         },
     },
     .paths = .{""},
-    .fingerprint = 0x10159def149663c8,
+    .fingerprint = 0x4b3005769274858b,
 }

@@ -1,9 +1,9 @@
 const std = @import("std");
-pub const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const sql = @import("../common/db.zig");
 const model = @import("model.zig");
 
-pub fn ensureSchema(db: *c.sqlite3) !void {
+pub fn ensureSchema(db: *sqlite.Db) !void {
     const schema: [:0]const u8 =
         \\CREATE TABLE IF NOT EXISTS app_state (
         \\    key   TEXT PRIMARY KEY CHECK (length(key) > 0),
@@ -71,21 +71,18 @@ pub fn ensureSchema(db: *c.sqlite3) !void {
         \\        REFERENCES windows(host, session_name, window_index) ON DELETE CASCADE
         \\);
     ;
-    try sql.exec(db, schema);
+    try db.execMulti(schema, .{});
     try dropObsoleteAttachDetachColumn(db);
 }
 
-fn dropObsoleteAttachDetachColumn(db: *c.sqlite3) !void {
-    const stmt = try sql.prepare(db, "PRAGMA table_info(attach_state);");
-    defer _ = c.sqlite3_finalize(stmt);
-    while (try sql.stepRowOrDone(stmt) == .row) {
-        const p = c.sqlite3_column_text(stmt, 1) orelse return error.BadDbData;
-        const n = c.sqlite3_column_bytes(stmt, 1);
-        const name: []const u8 = @as([*]const u8, @ptrCast(p))[0..@as(usize, @intCast(n))];
-        if (std.mem.eql(u8, name, "detach_char_sequence")) {
-            try sql.exec(db, "ALTER TABLE attach_state DROP COLUMN detach_char_sequence;");
-            return;
-        }
+fn dropObsoleteAttachDetachColumn(db: *sqlite.Db) !void {
+    const obsolete = try db.one(bool,
+        \\SELECT EXISTS(SELECT 1 FROM pragma_table_info('attach_state')
+        \\              WHERE name = 'detach_char_sequence')
+    , .{}, .{}) orelse return error.BadDbData;
+
+    if (obsolete) {
+        try db.exec("ALTER TABLE attach_state DROP COLUMN detach_char_sequence", .{}, .{});
     }
 }
 
@@ -102,20 +99,20 @@ pub const RuntimeDetachSequence = struct {
     }
 };
 
-pub fn clearRuntimeDetachSequences(db: *c.sqlite3) !void {
-    try sql.exec(db, "DELETE FROM runtime_detach_sequence;");
+pub fn clearRuntimeDetachSequences(db: *sqlite.Db) !void {
+    try db.exec("DELETE FROM runtime_detach_sequence", .{}, .{});
 }
 
-pub fn deleteRuntimeDetachSequence(db: *c.sqlite3, host: []const u8, session: []const u8) !void {
-    const stmt = try sql.prepare(db, "DELETE FROM runtime_detach_sequence WHERE host_id = ?1 AND session_id = ?2;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, session);
-    try sql.stepDone(stmt);
+pub fn deleteRuntimeDetachSequence(db: *sqlite.Db, host: []const u8, session: []const u8) !void {
+    try db.exec(
+        "DELETE FROM runtime_detach_sequence WHERE host_id = ? AND session_id = ?",
+        .{},
+        .{ host, session },
+    );
 }
 
 pub fn upsertRuntimeDetachSequence(
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     session: []const u8,
     prefix_key: []const u8,
@@ -124,257 +121,221 @@ pub fn upsertRuntimeDetachSequence(
     updated_at_ms: i64,
 ) !void {
     if (sequence_bytes.len == 0) return error.BadRuntimeDetachSequence;
-    const stmt = try sql.prepare(db,
-        \\INSERT INTO runtime_detach_sequence(host_id, session_id, prefix_key, detach_key, sequence_bytes, updated_at_ms)
-        \\VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+
+    try db.exec(
+        \\INSERT INTO runtime_detach_sequence(host_id, session_id, prefix_key, detach_key,
+        \\    sequence_bytes, updated_at_ms)
+        \\VALUES(?, ?, ?, ?, ?, ?)
         \\ON CONFLICT(host_id, session_id) DO UPDATE SET
         \\    prefix_key = excluded.prefix_key,
         \\    detach_key = excluded.detach_key,
         \\    sequence_bytes = excluded.sequence_bytes,
         \\    updated_at_ms = excluded.updated_at_ms;
-    );
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, session);
-    try sql.bindText(stmt, 3, prefix_key);
-    try sql.bindText(stmt, 4, detach_key);
-    try sql.bindBlob(stmt, 5, sequence_bytes);
-    try sql.bindI64(stmt, 6, updated_at_ms);
-    try sql.stepDone(stmt);
+    , .{}, .{
+        host,
+        session,
+        prefix_key,
+        detach_key,
+        sqlite.Blob{ .data = sequence_bytes },
+        updated_at_ms,
+    });
 }
 
 pub fn loadRuntimeDetachSequence(
     alloc: std.mem.Allocator,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     session: []const u8,
 ) !?RuntimeDetachSequence {
-    const stmt = try sql.prepare(db, "SELECT prefix_key, detach_key, sequence_bytes FROM runtime_detach_sequence WHERE host_id = ?1 AND session_id = ?2;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, session);
-    switch (try sql.stepRowOrDone(stmt)) {
-        .done => return null,
-        .row => {},
-    }
-    const prefix_key = try sql.colTextDup(alloc, stmt, 0);
-    errdefer alloc.free(prefix_key);
-    const detach_key = try sql.colTextDup(alloc, stmt, 1);
-    errdefer alloc.free(detach_key);
-    const sequence_bytes = try sql.colBlobDup(alloc, stmt, 2);
-    errdefer alloc.free(sequence_bytes);
-    return .{ .prefix_key = prefix_key, .detach_key = detach_key, .sequence_bytes = sequence_bytes };
+    return db.oneAlloc(RuntimeDetachSequence, alloc,
+        \\SELECT prefix_key, detach_key, sequence_bytes FROM runtime_detach_sequence
+        \\WHERE host_id = ? AND session_id = ?
+    , .{}, .{ host, session });
 }
 
 /// Replace one session's full structure. Other sessions are untouched, so
 /// archived (non-live) sessions survive a live-session sync.
 pub fn upsertSession(
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     name: []const u8,
     session: *const model.Session,
 ) !void {
-    try sql.exec(db, "BEGIN IMMEDIATE;");
-    errdefer sql.exec(db, "ROLLBACK;") catch {};
+    try db.exec("BEGIN IMMEDIATE", .{}, .{});
+    errdefer db.exec("ROLLBACK", .{}, .{}) catch |err|
+        std.log.err("session rollback failed: {}", .{err});
 
-    // Deleting the session row cascades its windows and panes away.
-    const stmt_del = try sql.prepare(db, "DELETE FROM sessions WHERE host = ?1 AND session_name = ?2;");
-    defer _ = c.sqlite3_finalize(stmt_del);
-    try sql.bindText(stmt_del, 1, host);
-    try sql.bindText(stmt_del, 2, name);
-    try sql.stepDone(stmt_del);
-
-    const stmt_ses = try sql.prepare(db, "INSERT INTO sessions(host, session_name, active_window_index) VALUES(?1, ?2, ?3);");
-    defer _ = c.sqlite3_finalize(stmt_ses);
-    try sql.bindText(stmt_ses, 1, host);
-    try sql.bindText(stmt_ses, 2, name);
-    try sql.bindI64(stmt_ses, 3, @intCast(session.active_window_index));
-    try sql.stepDone(stmt_ses);
-
-    const stmt_win = try sql.prepare(
-        db,
-        "INSERT INTO windows(host, session_name, window_index, window_name, window_layout, window_zoomed_flag, active_pane_index) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+    // Deleting the session cascades to its windows and panes.
+    try deleteSession(db, host, name);
+    try db.exec(
+        "INSERT INTO sessions(host, session_name, active_window_index) VALUES(?, ?, ?)",
+        .{},
+        .{ host, name, session.active_window_index },
     );
-    defer _ = c.sqlite3_finalize(stmt_win);
 
-    const stmt_pane = try sql.prepare(db, "INSERT INTO panes(host, session_name, window_index, pane_index, pane_cwd) VALUES(?1, ?2, ?3, ?4, ?5);");
-    defer _ = c.sqlite3_finalize(stmt_pane);
+    var insert_window = try db.prepare(
+        \\INSERT INTO windows(host, session_name, window_index, window_name, window_layout,
+        \\                    window_zoomed_flag, active_pane_index)
+        \\VALUES(?, ?, ?, ?, ?, ?, ?)
+    );
+    defer insert_window.deinit();
 
-    var wit = session.windows.iterator();
-    while (wit.next()) |we| {
-        const wi = we.key_ptr.*;
-        const window = we.value_ptr;
+    var insert_pane = try db.prepare(
+        \\INSERT INTO panes(host, session_name, window_index, pane_index, pane_cwd)
+        \\VALUES(?, ?, ?, ?, ?)
+    );
+    defer insert_pane.deinit();
 
-        sql.resetClear(stmt_win);
-        try sql.bindText(stmt_win, 1, host);
-        try sql.bindText(stmt_win, 2, name);
-        try sql.bindI64(stmt_win, 3, @intCast(wi));
-        try sql.bindText(stmt_win, 4, window.name);
-        try sql.bindText(stmt_win, 5, window.layout);
-        try sql.bindBoolInt(stmt_win, 6, window.is_zoomed);
-        try sql.bindI64(stmt_win, 7, @intCast(window.active_pane_index));
-        try sql.stepDone(stmt_win);
+    var windows = session.windows.iterator();
+    while (windows.next()) |entry| {
+        const index = entry.key_ptr.*;
+        const window = entry.value_ptr;
+        defer insert_window.reset();
+        try insert_window.exec(.{}, .{
+            host,
+            name,
+            index,
+            window.name,
+            window.layout,
+            window.is_zoomed,
+            window.active_pane_index,
+        });
 
-        var pit = window.panes.iterator();
-        while (pit.next()) |pe| {
-            sql.resetClear(stmt_pane);
-            try sql.bindText(stmt_pane, 1, host);
-            try sql.bindText(stmt_pane, 2, name);
-            try sql.bindI64(stmt_pane, 3, @intCast(wi));
-            try sql.bindI64(stmt_pane, 4, @intCast(pe.key_ptr.*));
-            try sql.bindText(stmt_pane, 5, pe.value_ptr.cwd);
-            try sql.stepDone(stmt_pane);
+        var panes = window.panes.iterator();
+        while (panes.next()) |pane| {
+            defer insert_pane.reset();
+            try insert_pane.exec(.{}, .{ host, name, index, pane.key_ptr.*, pane.value_ptr.cwd });
         }
     }
 
-    try sql.exec(db, "COMMIT;");
+    try db.exec("COMMIT", .{}, .{});
 }
 
-pub fn deleteSession(db: *c.sqlite3, host: []const u8, name: []const u8) !void {
-    const stmt = try sql.prepare(db, "DELETE FROM sessions WHERE host = ?1 AND session_name = ?2;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, name);
-    try sql.stepDone(stmt);
+pub fn deleteSession(db: *sqlite.Db, host: []const u8, name: []const u8) !void {
+    try db.exec("DELETE FROM sessions WHERE host = ? AND session_name = ?", .{}, .{ host, name });
 }
 
-pub fn deleteHost(db: *c.sqlite3, host: []const u8) !void {
-    try sql.exec(db, "BEGIN IMMEDIATE;");
-    errdefer sql.exec(db, "ROLLBACK;") catch {};
+pub fn deleteHost(db: *sqlite.Db, host: []const u8) !void {
+    try db.exec("BEGIN IMMEDIATE", .{}, .{});
+    errdefer db.exec("ROLLBACK", .{}, .{}) catch |err|
+        std.log.err("host rollback failed: {}", .{err});
 
     inline for (.{
-        "DELETE FROM attach_state WHERE host = ?1;",
-        "DELETE FROM host_state WHERE host = ?1;",
-        "DELETE FROM host_status WHERE host = ?1;",
-        "DELETE FROM runtime_detach_sequence WHERE host_id = ?1;",
-        "DELETE FROM sessions WHERE host = ?1;",
+        "DELETE FROM attach_state WHERE host = ?;",
+        "DELETE FROM host_state WHERE host = ?;",
+        "DELETE FROM host_status WHERE host = ?;",
+        "DELETE FROM runtime_detach_sequence WHERE host_id = ?;",
+        "DELETE FROM sessions WHERE host = ?;",
     }) |query| {
-        const stmt = try sql.prepare(db, query);
-        defer _ = c.sqlite3_finalize(stmt);
-        try sql.bindText(stmt, 1, host);
-        try sql.stepDone(stmt);
+        try db.exec(query, .{}, .{host});
     }
 
-    try sql.exec(db, "COMMIT;");
+    try db.exec("COMMIT", .{}, .{});
 }
 
 pub fn loadSession(
     alloc: std.mem.Allocator,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     name: []const u8,
 ) !?model.Session {
-    var session: model.Session = .{ .windows = .init(alloc), .active_window_index = 0 };
+    const active = try db.one(
+        u32,
+        "SELECT active_window_index FROM sessions WHERE host = ? AND session_name = ?",
+        .{},
+        .{ host, name },
+    ) orelse return null;
+    var session = model.Session{
+        .windows = .init(alloc),
+        .active_window_index = active,
+    };
     errdefer session.deinit(alloc);
 
-    {
-        const stmt = try sql.prepare(db, "SELECT active_window_index FROM sessions WHERE host = ?1 AND session_name = ?2;");
-        defer _ = c.sqlite3_finalize(stmt);
-        try sql.bindText(stmt, 1, host);
-        try sql.bindText(stmt, 2, name);
-        switch (try sql.stepRowOrDone(stmt)) {
-            .done => return null,
-            .row => session.active_window_index = @intCast(c.sqlite3_column_int64(stmt, 0)),
-        }
+    var windows = try db.prepare(
+        \\SELECT window_index, window_name, window_layout, window_zoomed_flag, active_pane_index
+        \\FROM windows WHERE host = ? AND session_name = ?
+    );
+    defer windows.deinit();
+
+    var window_rows = try windows.iterator(struct {
+        index: u32,
+        name: []u8,
+        layout: []u8,
+        zoomed: bool,
+        active_pane: u32,
+    }, .{ host, name });
+    while (try window_rows.nextAlloc(alloc, .{})) |row| {
+        errdefer alloc.free(row.name);
+        errdefer alloc.free(row.layout);
+        try session.windows.put(row.index, .{
+            .name = row.name,
+            .layout = row.layout,
+            .is_zoomed = row.zoomed,
+            .active_pane_index = row.active_pane,
+            .panes = .init(alloc),
+        });
     }
 
-    {
-        const stmt = try sql.prepare(
-            db,
-            "SELECT window_index, window_name, window_layout, window_zoomed_flag, active_pane_index FROM windows WHERE host = ?1 AND session_name = ?2;",
-        );
-        defer _ = c.sqlite3_finalize(stmt);
-        try sql.bindText(stmt, 1, host);
-        try sql.bindText(stmt, 2, name);
-        while (try sql.stepRowOrDone(stmt) == .row) {
-            const wi: u32 = @intCast(c.sqlite3_column_int64(stmt, 0));
-            const name_dup = try sql.colTextDup(alloc, stmt, 1);
-            errdefer alloc.free(name_dup);
-            const layout_dup = try sql.colTextDup(alloc, stmt, 2);
-            errdefer alloc.free(layout_dup);
-            try session.windows.put(wi, .{
-                .name = name_dup,
-                .layout = layout_dup,
-                .is_zoomed = c.sqlite3_column_int(stmt, 3) != 0,
-                .active_pane_index = @intCast(c.sqlite3_column_int64(stmt, 4)),
-                .panes = .init(alloc),
-            });
-        }
-    }
+    var panes = try db.prepare(
+        \\SELECT window_index, pane_index, pane_cwd
+        \\FROM panes WHERE host = ? AND session_name = ?
+    );
+    defer panes.deinit();
 
-    {
-        const stmt = try sql.prepare(db, "SELECT window_index, pane_index, pane_cwd FROM panes WHERE host = ?1 AND session_name = ?2;");
-        defer _ = c.sqlite3_finalize(stmt);
-        try sql.bindText(stmt, 1, host);
-        try sql.bindText(stmt, 2, name);
-        while (try sql.stepRowOrDone(stmt) == .row) {
-            const wi: u32 = @intCast(c.sqlite3_column_int64(stmt, 0));
-            const pi: u32 = @intCast(c.sqlite3_column_int64(stmt, 1));
-            const window = session.windows.getPtr(wi) orelse return error.BadDbData;
-            const cwd = try sql.colTextDup(alloc, stmt, 2);
-            errdefer alloc.free(cwd);
-            try window.panes.put(pi, .{ .cwd = cwd });
-        }
+    var pane_rows = try panes.iterator(struct {
+        window: u32,
+        index: u32,
+        cwd: []u8,
+    }, .{ host, name });
+    while (try pane_rows.nextAlloc(alloc, .{})) |row| {
+        errdefer alloc.free(row.cwd);
+        const window = session.windows.getPtr(row.window) orelse return error.BadDbData;
+        try window.panes.put(row.index, .{ .cwd = row.cwd });
     }
 
     return session;
 }
 
-pub fn listSessionNames(alloc: std.mem.Allocator, db: *c.sqlite3, host: []const u8) ![][]u8 {
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |n| alloc.free(n);
-        names.deinit(alloc);
-    }
+pub fn listSessionNames(alloc: std.mem.Allocator, db: *sqlite.Db, host: []const u8) ![][]u8 {
+    var stmt = try db.prepare(
+        "SELECT session_name FROM sessions WHERE host = ? ORDER BY session_name",
+    );
+    defer stmt.deinit();
 
-    const stmt = try sql.prepare(db, "SELECT session_name FROM sessions WHERE host = ?1 ORDER BY session_name;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    while (try sql.stepRowOrDone(stmt) == .row) {
-        try names.append(alloc, try sql.colTextDup(alloc, stmt, 0));
-    }
-    return names.toOwnedSlice(alloc);
+    return stmt.all([]u8, alloc, .{}, .{host});
 }
 
-pub fn setActiveSession(db: *c.sqlite3, host: []const u8, name: []const u8) !void {
-    const stmt = try sql.prepare(db, "INSERT OR REPLACE INTO host_state(host, active_session_name) VALUES(?1, ?2);");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, name);
-    try sql.stepDone(stmt);
+pub fn setActiveSession(db: *sqlite.Db, host: []const u8, name: []const u8) !void {
+    try db.exec(
+        "INSERT OR REPLACE INTO host_state(host, active_session_name) VALUES(?, ?)",
+        .{},
+        .{ host, name },
+    );
 }
 
-pub fn getActiveSession(alloc: std.mem.Allocator, db: *c.sqlite3, host: []const u8) !?[]u8 {
-    const stmt = try sql.prepare(db, "SELECT active_session_name FROM host_state WHERE host = ?1;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    return switch (try sql.stepRowOrDone(stmt)) {
-        .done => null,
-        .row => try sql.colTextDup(alloc, stmt, 0),
-    };
+pub fn getActiveSession(alloc: std.mem.Allocator, db: *sqlite.Db, host: []const u8) !?[]u8 {
+    return db.oneAlloc(
+        []u8,
+        alloc,
+        "SELECT active_session_name FROM host_state WHERE host = ?",
+        .{},
+        .{host},
+    );
 }
 
 /// Record whether the daemon currently has a live connection to `host`. The
 /// display reads this to mark unreachable hosts without doing its own probe.
-pub fn setHostOnline(db: *c.sqlite3, host: []const u8, online: bool, now: i64) !void {
-    const stmt = try sql.prepare(db, "INSERT OR REPLACE INTO host_status(host, online, updated_at) VALUES(?1, ?2, ?3);");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindBoolInt(stmt, 2, online);
-    try sql.bindI64(stmt, 3, now);
-    try sql.stepDone(stmt);
+pub fn setHostOnline(db: *sqlite.Db, host: []const u8, online: bool, now: i64) !void {
+    try db.exec(
+        "INSERT OR REPLACE INTO host_status(host, online, updated_at) VALUES(?, ?, ?)",
+        .{},
+        .{ host, online, now },
+    );
 }
 
-/// The daemon's last-recorded reachability for `host`: true/false, or null when
-/// no daemon has reported on it yet (treat as unknown → not reachable).
-pub fn getHostOnline(db: *c.sqlite3, host: []const u8) !?bool {
-    const stmt = try sql.prepare(db, "SELECT online FROM host_status WHERE host = ?1;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    return switch (try sql.stepRowOrDone(stmt)) {
-        .done => null,
-        .row => c.sqlite3_column_int(stmt, 0) != 0,
-    };
+/// Null means the daemon has not probed this host yet.
+pub fn getHostOnline(db: *sqlite.Db, host: []const u8) !?bool {
+    return db.one(bool, "SELECT online FROM host_status WHERE host = ?", .{}, .{host});
 }
 
 fn oneWindowSession(alloc: std.mem.Allocator) !model.Session {
@@ -394,8 +355,9 @@ fn oneWindowSession(alloc: std.mem.Allocator) !model.Session {
 
 test "upsertSession roundtrips via loadSession" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
@@ -408,8 +370,9 @@ test "upsertSession roundtrips via loadSession" {
 
 test "upsertSession of one session preserves the others (archived survive)" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
@@ -431,8 +394,9 @@ test "upsertSession of one session preserves the others (archived survive)" {
 
 test "deleteSession removes the session and is a no-op when absent" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
@@ -445,8 +409,9 @@ test "deleteSession removes the session and is a no-op when absent" {
 
 test "deleteHost removes all host-scoped tmux rows and cascades children" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
@@ -470,8 +435,9 @@ test "deleteHost removes all host-scoped tmux rows and cascades children" {
 // separate: deleting/listing one host must not touch the other.
 test "sessions on different hosts are independent rows" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
@@ -495,8 +461,9 @@ test "sessions on different hosts are independent rows" {
 }
 
 test "host online status is unknown until set, then read back per host" {
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     // No row yet → unknown (null), distinct from a recorded false.
     try std.testing.expect((try getHostOnline(db, "devbox")) == null);
@@ -512,8 +479,9 @@ test "host online status is unknown until set, then read back per host" {
 
 test "runtime detach sequence is upserted, loaded and cleared" {
     const alloc = std.testing.allocator;
-    const database = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try upsertRuntimeDetachSequence(database, "local", "work", "C-b", "d", "\x02d", 1000);
     var got = (try loadRuntimeDetachSequence(alloc, database, "local", "work")) orelse return error.TestUnexpectedResult;
@@ -522,11 +490,11 @@ test "runtime detach sequence is upserted, loaded and cleared" {
     try std.testing.expectEqualStrings("d", got.detach_key);
     try std.testing.expectEqualStrings("\x02d", got.sequence_bytes);
 
-    try upsertRuntimeDetachSequence(database, "local", "work", "C-a", "d", "\x01d", 2000);
+    try upsertRuntimeDetachSequence(database, "local", "work", "C-a", "d", "\x00d", 2000);
     var updated = (try loadRuntimeDetachSequence(alloc, database, "local", "work")) orelse return error.TestUnexpectedResult;
     defer updated.deinit(alloc);
     try std.testing.expectEqualStrings("C-a", updated.prefix_key);
-    try std.testing.expectEqualStrings("\x01d", updated.sequence_bytes);
+    try std.testing.expectEqualStrings("\x00d", updated.sequence_bytes);
 
     try deleteRuntimeDetachSequence(database, "local", "work");
     try std.testing.expect((try loadRuntimeDetachSequence(alloc, database, "local", "work")) == null);
@@ -537,15 +505,17 @@ test "runtime detach sequence is upserted, loaded and cleared" {
 }
 
 test "runtime detach sequence rejects empty bytes" {
-    const database = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
     try std.testing.expectError(error.BadRuntimeDetachSequence, upsertRuntimeDetachSequence(database, "local", "work", "C-b", "d", "", 1000));
 }
 
 test "active session is stored per host, overwritten, and read back" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     try std.testing.expect((try getActiveSession(alloc, db, "local")) == null);
 

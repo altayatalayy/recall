@@ -1,9 +1,9 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const sql = @import("../common/db.zig");
 const model = @import("model.zig");
 
-pub fn ensureTasksSchema(db: *c.sqlite3) !void {
+pub fn ensureTasksSchema(db: *sqlite.Db) !void {
     const schema: [:0]const u8 =
         \\CREATE TABLE IF NOT EXISTS tasks (
         \\    id               INTEGER PRIMARY KEY,
@@ -16,13 +16,14 @@ pub fn ensureTasksSchema(db: *c.sqlite3) !void {
         \\    local_updated_at INTEGER NOT NULL
         \\);
     ;
-    try sql.exec(db, schema);
+    try db.execMulti(schema, .{});
 }
 
-pub fn upsertTask(db: *c.sqlite3, task: *const model.Task) !void {
-    const stmt = try sql.prepare(db,
-        \\INSERT INTO tasks (id, title, state, iteration_path, project, url, azure_updated_at, local_updated_at)
-        \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+pub fn upsertTask(db: *sqlite.Db, task: *const model.Task) !void {
+    try db.exec(
+        \\INSERT INTO tasks (id, title, state, iteration_path, project, url,
+        \\    azure_updated_at, local_updated_at)
+        \\VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         \\ON CONFLICT(id) DO UPDATE SET
         \\  title=excluded.title,
         \\  state=excluded.state,
@@ -32,61 +33,45 @@ pub fn upsertTask(db: *c.sqlite3, task: *const model.Task) !void {
         \\  azure_updated_at=excluded.azure_updated_at,
         \\  local_updated_at=excluded.local_updated_at
         \\;
-    );
-    defer _ = c.sqlite3_finalize(stmt);
-
-    try sql.bindI64(stmt, 1, @intCast(task.id));
-    try sql.bindText(stmt, 2, task.title);
-    try sql.bindText(stmt, 3, task.state.dbString());
-    try sql.bindText(stmt, 4, task.iteration_path);
-    try sql.bindText(stmt, 5, task.project);
-    try sql.bindText(stmt, 6, task.url);
-    try sql.bindText(stmt, 7, task.azure_updated_at);
-    try sql.bindI64(stmt, 8, task.local_updated_at);
-    try sql.stepDone(stmt);
+    , .{}, .{
+        task.id,
+        task.title,
+        task.state.dbString(),
+        task.iteration_path,
+        task.project,
+        task.url,
+        task.azure_updated_at,
+        task.local_updated_at,
+    });
 }
 
-pub fn loadTaskFromDb(alloc: std.mem.Allocator, db: *c.sqlite3, id: i64) !?model.Task {
-    const stmt = try sql.prepare(db,
-        \\SELECT id, title, state, iteration_path, project, url, azure_updated_at, local_updated_at
-        \\FROM tasks
-        \\WHERE id = ?1;
-    );
-    defer _ = c.sqlite3_finalize(stmt);
+pub fn loadTaskFromDb(alloc: std.mem.Allocator, db: *sqlite.Db, id: i64) !?model.Task {
+    if (id < 0) return error.BadDbData;
 
-    try sql.bindI64(stmt, 1, id);
-
-    switch (try sql.stepRowOrDone(stmt)) {
-        .done => return null,
-        .row => {},
-    }
-
-    const state_raw = try sql.colTextDup(alloc, stmt, 2);
-    defer alloc.free(state_raw);
-
-    const title = try sql.colTextDup(alloc, stmt, 1);
-    errdefer alloc.free(title);
-    const iteration_path = try sql.colTextDup(alloc, stmt, 3);
-    errdefer alloc.free(iteration_path);
-    const project = try sql.colTextDup(alloc, stmt, 4);
-    errdefer alloc.free(project);
-    const url = try sql.colTextDup(alloc, stmt, 5);
-    errdefer alloc.free(url);
-    const azure_updated_at = try sql.colTextDup(alloc, stmt, 6);
-    errdefer alloc.free(azure_updated_at);
-
-    const stored_id = c.sqlite3_column_int64(stmt, 0);
-    if (stored_id < 0) return error.BadDbData;
+    const Row = struct {
+        title: []u8,
+        state: []u8,
+        iteration_path: []u8,
+        project: []u8,
+        url: []u8,
+        azure_updated_at: []u8,
+        local_updated_at: i64,
+    };
+    const row = try db.oneAlloc(Row, alloc,
+        \\SELECT title, state, iteration_path, project, url, azure_updated_at, local_updated_at
+        \\FROM tasks WHERE id = ?
+    , .{}, .{id}) orelse return null;
+    defer alloc.free(row.state);
 
     return .{
-        .id = @intCast(stored_id),
-        .title = title,
-        .state = model.TaskState.fromDbString(state_raw),
-        .iteration_path = iteration_path,
-        .project = project,
-        .url = url,
-        .azure_updated_at = azure_updated_at,
-        .local_updated_at = c.sqlite3_column_int64(stmt, 7),
+        .id = @intCast(id),
+        .title = row.title,
+        .state = model.TaskState.fromDbString(row.state),
+        .iteration_path = row.iteration_path,
+        .project = row.project,
+        .url = row.url,
+        .azure_updated_at = row.azure_updated_at,
+        .local_updated_at = row.local_updated_at,
     };
 }
 
@@ -94,34 +79,26 @@ pub fn loadTaskFromDb(alloc: std.mem.Allocator, db: *c.sqlite3, id: i64) !?model
 /// Caller owns the returned slice.
 pub fn selectStaleOpenTaskIds(
     alloc: std.mem.Allocator,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     now: i64,
     ttl_seconds: i64,
 ) ![]i64 {
-    var ids: std.ArrayList(i64) = .empty;
-    errdefer ids.deinit(alloc);
-
-    const stmt = try sql.prepare(db,
+    var stmt = try db.prepare(
         \\SELECT id FROM tasks
-        \\WHERE state != 'closed' AND local_updated_at <= (?1 - ?2)
-        \\ORDER BY id;
+        \\WHERE state != 'closed' AND local_updated_at <= (? - ?)
+        \\ORDER BY id
     );
-    defer _ = c.sqlite3_finalize(stmt);
+    defer stmt.deinit();
 
-    try sql.bindI64(stmt, 1, now);
-    try sql.bindI64(stmt, 2, ttl_seconds);
-
-    while (try sql.stepRowOrDone(stmt) == .row) {
-        try ids.append(alloc, c.sqlite3_column_int64(stmt, 0));
-    }
-    return ids.toOwnedSlice(alloc);
+    return stmt.all(i64, alloc, .{}, .{ now, ttl_seconds });
 }
 
 test "sqlite tasks upsert load roundtrip" {
     const alloc = std.testing.allocator;
 
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var task = model.Task{
         .id = 123,
@@ -146,8 +123,9 @@ test "sqlite tasks upsert load roundtrip" {
 test "sqlite tasks upsert updates fields" {
     const alloc = std.testing.allocator;
 
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var t1 = model.Task{
         .id = 1,
@@ -184,8 +162,9 @@ test "sqlite tasks upsert updates fields" {
 test "sqlite tasks select stale open ids" {
     const alloc = std.testing.allocator;
 
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var t1 = model.Task{
         .id = 10,

@@ -2,7 +2,7 @@ const std = @import("std");
 
 const max_control_children = 64;
 
-var control_children: [max_control_children]c_int = [_]c_int{0} ** max_control_children;
+var control_children: [max_control_children]c_int = @splat(0);
 
 pub fn installSignalHandlers() void {
     const act: std.posix.Sigaction = .{

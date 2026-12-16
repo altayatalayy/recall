@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const builtin = @import("builtin");
 
 const recall = @import("recall_shared");
@@ -9,7 +9,7 @@ const openState = recall.openState;
 pub const StateDb = struct {
     io: std.Io,
     path: [:0]const u8,
-    db: *c.sqlite3,
+    db: sqlite.Db,
     inode: ?std.Io.File.INode,
 
     pub fn open(io: std.Io, path: [:0]const u8) !StateDb {
@@ -22,7 +22,7 @@ pub const StateDb = struct {
     }
 
     pub fn deinit(self: *StateDb) void {
-        _ = c.sqlite3_close(self.db);
+        self.db.deinit();
     }
 
     pub fn recover(self: *StateDb, host: []const u8) void {
@@ -34,7 +34,7 @@ pub const StateDb = struct {
             log.err("daemon[{s}]: reopen state db failed: {}", .{ host, err });
             return;
         };
-        _ = c.sqlite3_close(self.db);
+        self.db.deinit();
         self.db = fresh;
         self.inode = inodeOf(self.io, self.path);
         if (!builtin.is_test) {
@@ -75,5 +75,6 @@ test "recreates the state db after it is deleted" {
 
     const after = inodeOf(io, db_path) orelse return error.TestUnexpectedResult;
     try std.testing.expect(after != first);
-    try std.testing.expect((try recall.tmux_db.loadSession(alloc, state.db, "test", "absent")) == null);
+    const missing = try recall.tmux_db.loadSession(alloc, &state.db, "test", "absent");
+    try std.testing.expect(missing == null);
 }

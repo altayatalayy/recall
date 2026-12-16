@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const tmux = @import("../tmux/tmux.zig");
 const ado = @import("../ado/ado.zig");
 const openState = @import("../common/db.zig").openState;
@@ -55,7 +55,7 @@ pub fn dropSession(
 pub fn buildCandidates(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     cfg: ?AdoConfig,
     inside_tmux: bool,
     hosts: []const Transport,
@@ -76,7 +76,7 @@ pub fn buildCandidates(
 fn appendHost(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     cfg: ?AdoConfig,
     inside_tmux: bool,
     host: *const Transport,
@@ -153,7 +153,7 @@ fn lessThan(_: void, a: Candidate, b: Candidate) bool {
 fn ticketFor(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     cfg: ?AdoConfig,
     name: []const u8,
 ) ?ado.model.Task {
@@ -183,8 +183,9 @@ fn testCand(alloc: std.mem.Allocator, host: []const u8, name: []const u8) !Candi
 
 test "buildCandidates lists a reachable host's sessions" {
     const alloc = std.testing.allocator;
-    const db = try openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = tmux.model.Session{ .windows = .init(alloc), .active_window_index = 0 };
     defer session.deinit(alloc);
@@ -211,8 +212,9 @@ test "buildCandidates lists a reachable host's sessions" {
 
 test "buildCandidates collapses an unreachable host to one null-name placeholder" {
     const alloc = std.testing.allocator;
-    const db = try openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = tmux.model.Session{ .windows = .init(alloc), .active_window_index = 0 };
     defer session.deinit(alloc);
@@ -240,8 +242,9 @@ test "buildCandidates collapses an unreachable host to one null-name placeholder
 
 test "buildCandidates excludes active local session when inside tmux" {
     const alloc = std.testing.allocator;
-    const db = try openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     var session = tmux.model.Session{ .windows = .init(alloc), .active_window_index = 0 };
     defer session.deinit(alloc);

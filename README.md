@@ -14,9 +14,23 @@ them later, with optional Azure DevOps ticket annotations.
   reopens the picker with the current session as the `Esc` fallback.
 - Annotates sessions named after Azure DevOps ticket IDs with title and state.
 
-## Install
+## Build with Nix
 
-Requires `zig`, `tmux`, `sqlite3`, `gdbus`, `sudo`, `setcap`, and `systemd --user`.
+On x86-64 Linux, run these commands from the repository root.
+
+```sh
+nix build
+./result/bin/recall --help
+nix flake check
+```
+
+The package builds and tests all three binaries. It leaves the existing installation,
+user services and GNOME extension alone.
+
+## Manual install
+
+The manual installer replaces the active installation. SQLite comes bundled with `zig-sqlite`.
+It requires Zig 0.17.1, `tmux`, `gdbus`, `sudo`, `setcap` and a systemd user session.
 
 ```sh
 bash install.sh
@@ -118,6 +132,10 @@ command = { program = "/home/you/.local/bin/recall-hotkey" }
 ```
 
 ## Development
+
+Run `nix develop` for Zig 0.17.1, ZLS, SQLite and the test tools. The Docker tests
+require a running Docker Engine. Zig fetches the pinned libraries from
+`build.zig.zon` on the first build.
 
 ```sh
 zig build test      # source unit/integration tests

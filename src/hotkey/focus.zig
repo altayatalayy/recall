@@ -57,7 +57,12 @@ pub fn masterFdFor(io: std.Io, pid: i64) !i32 {
     var it = d.iterate();
     while (try it.next(io)) |entry| {
         var link_buf: [96]u8 = undefined;
-        const link_path = try std.fmt.bufPrintZ(&link_buf, "/proc/{d}/fd/{s}", .{ pid, entry.name });
+        const link_path = try std.fmt.bufPrintSentinel(
+            &link_buf,
+            "/proc/{d}/fd/{s}",
+            .{ pid, entry.name },
+            0,
+        );
         var dst_buf: [64]u8 = undefined;
         const n = linux.readlinkat(linux.AT.FDCWD, link_path.ptr, &dst_buf, dst_buf.len);
         const sn: isize = @bitCast(n);
@@ -84,7 +89,7 @@ fn pidfdGetfd(pfd: i32, targetfd: i32) !i32 {
     const rc = linux.syscall3(.pidfd_getfd, @intCast(pfd), @intCast(targetfd), 0);
     const sret: isize = @bitCast(rc);
     if (sret < 0) {
-        return switch (@as(linux.E, @enumFromInt(@as(usize, @intCast(-sret))))) {
+        return switch (@as(linux.E, @fromBackingInt(@intCast(@as(usize, @intCast(-sret)))))) {
             .PERM, .ACCES => error.NeedPtraceCap,
             else => error.PidfdGetfdFailed,
         };

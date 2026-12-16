@@ -1,6 +1,6 @@
 //! Per-terminal foreground attach rows.
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const sql = @import("db.zig");
 
 pub const Record = struct {
@@ -22,97 +22,65 @@ pub const Owned = struct {
     }
 };
 
-pub fn write(db: *c.sqlite3, rec: Record, updated_at: i64) !void {
-    const stmt = try sql.prepare(db,
+pub fn write(db: *sqlite.Db, rec: Record, updated_at: i64) !void {
+    try db.exec(
         \\INSERT INTO attach_state(terminal_id, host, session_name, attach_pid, updated_at)
-        \\VALUES(?1, ?2, ?3, ?4, ?5)
+        \\VALUES(?, ?, ?, ?, ?)
         \\ON CONFLICT(terminal_id) DO UPDATE SET
         \\    host = excluded.host,
         \\    session_name = excluded.session_name,
         \\    attach_pid = excluded.attach_pid,
         \\    updated_at = excluded.updated_at;
-    );
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, rec.terminal_id);
-    try sql.bindText(stmt, 2, rec.host);
-    try sql.bindText(stmt, 3, rec.session);
-    try sql.bindI64(stmt, 4, rec.attach_pid);
-    try sql.bindI64(stmt, 5, updated_at);
-    try sql.stepDone(stmt);
+    , .{}, .{ rec.terminal_id, rec.host, rec.session, rec.attach_pid, updated_at });
 }
 
-pub fn remove(db: *c.sqlite3, terminal_id: []const u8) !void {
-    const stmt = try sql.prepare(db, "DELETE FROM attach_state WHERE terminal_id = ?1;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, terminal_id);
-    try sql.stepDone(stmt);
+pub fn remove(db: *sqlite.Db, terminal_id: []const u8) !void {
+    try db.exec("DELETE FROM attach_state WHERE terminal_id = ?", .{}, .{terminal_id});
 }
 
-pub fn read(alloc: std.mem.Allocator, db: *c.sqlite3, terminal_id: []const u8) !?Owned {
-    const stmt = try sql.prepare(
-        db,
-        "SELECT terminal_id, host, session_name, attach_pid FROM attach_state WHERE terminal_id = ?1;",
-    );
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, terminal_id);
-
-    switch (try sql.stepRowOrDone(stmt)) {
-        .done => return null,
-        .row => {},
-    }
-
-    const owned_terminal_id = try sql.colTextDup(alloc, stmt, 0);
-    errdefer alloc.free(owned_terminal_id);
-    const host = try sql.colTextDup(alloc, stmt, 1);
-    errdefer alloc.free(host);
-    const session = try sql.colTextDup(alloc, stmt, 2);
-    errdefer alloc.free(session);
+pub fn read(alloc: std.mem.Allocator, db: *sqlite.Db, terminal_id: []const u8) !?Owned {
+    const record = try db.oneAlloc(Record, alloc,
+        \\SELECT terminal_id, host, session_name, attach_pid
+        \\FROM attach_state WHERE terminal_id = ?
+    , .{}, .{terminal_id}) orelse return null;
 
     return .{
         .alloc = alloc,
-        .record = .{
-            .terminal_id = owned_terminal_id,
-            .host = host,
-            .session = session,
-            .attach_pid = c.sqlite3_column_int64(stmt, 3),
-        },
+        .record = record,
     };
 }
 
 pub fn updateTerminalSession(
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     terminal_id: []const u8,
     session: []const u8,
     updated_at: i64,
 ) !void {
-    const stmt = try sql.prepare(db, "UPDATE attach_state SET session_name = ?3, updated_at = ?4 WHERE host = ?1 AND terminal_id = ?2;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, terminal_id);
-    try sql.bindText(stmt, 3, session);
-    try sql.bindI64(stmt, 4, updated_at);
-    try sql.stepDone(stmt);
+    try db.exec(
+        \\UPDATE attach_state SET session_name = ?, updated_at = ?
+        \\WHERE host = ? AND terminal_id = ?
+    , .{}, .{ session, updated_at, host, terminal_id });
 }
 
 pub fn updateHostSession(
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: []const u8,
     session: []const u8,
     updated_at: i64,
 ) !void {
-    const stmt = try sql.prepare(db, "UPDATE attach_state SET session_name = ?2, updated_at = ?3 WHERE host = ?1;");
-    defer _ = c.sqlite3_finalize(stmt);
-    try sql.bindText(stmt, 1, host);
-    try sql.bindText(stmt, 2, session);
-    try sql.bindI64(stmt, 3, updated_at);
-    try sql.stepDone(stmt);
+    try db.exec(
+        "UPDATE attach_state SET session_name = ?, updated_at = ? WHERE host = ?",
+        .{},
+        .{ session, updated_at, host },
+    );
 }
 
 test "write, read, update and remove a record" {
     const alloc = std.testing.allocator;
-    const db = try sql.openState(":memory:");
-    defer _ = c.sqlite3_close(db);
+    var connection = try sql.openState(":memory:");
+    defer connection.deinit();
+    const db = &connection;
 
     try write(db, .{
         .terminal_id = "/dev/pts/7",

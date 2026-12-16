@@ -12,7 +12,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     coreutils \
     expect \
     grep \
-    libsqlite3-0 \
     openssh-client \
     openssh-server \
     procps \

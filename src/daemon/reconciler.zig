@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 
 const recall = @import("recall_shared");
 const active = recall.active;
@@ -13,7 +13,7 @@ const Transport = recall.Transport;
 pub const Reconciler = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     transport: *const Transport,
     known: std.StringHashMap([]u8),
     state_db: ?*StateDb = null,
@@ -21,7 +21,7 @@ pub const Reconciler = struct {
     pub fn init(
         alloc: std.mem.Allocator,
         io: std.Io,
-        database: *c.sqlite3,
+        database: *sqlite.Db,
         transport: *const Transport,
     ) Reconciler {
         return .{
@@ -39,7 +39,7 @@ pub const Reconciler = struct {
         state: *StateDb,
         transport: *const Transport,
     ) Reconciler {
-        var self = init(alloc, io, state.db, transport);
+        var self = init(alloc, io, &state.db, transport);
         self.state_db = state;
         return self;
     }
@@ -51,7 +51,6 @@ pub const Reconciler = struct {
     pub fn recoverDb(self: *Reconciler) void {
         const state = self.state_db orelse return;
         state.recover(self.transport.id);
-        self.db = state.db;
     }
 
     pub fn reconcile(self: *Reconciler) !void {
@@ -231,8 +230,9 @@ const openState = recall.openState;
 test "reconcile keeps missing live sessions as restorable snapshots" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);
@@ -257,8 +257,9 @@ test "reconcile keeps missing live sessions as restorable snapshots" {
 test "reconcile is a no-op when the server is gone" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);
@@ -278,8 +279,9 @@ test "reconcile is a no-op when the server is gone" {
 test "reconcile preserves sessions across a server restart" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);
@@ -302,8 +304,9 @@ test "reconcile preserves sessions across a server restart" {
 test "reconcile removes the old DB row when a live session is renamed" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);
@@ -332,8 +335,9 @@ test "reconcile removes the old DB row when a live session is renamed" {
 test "integration: a session survives reconcile -> DB -> restore" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);

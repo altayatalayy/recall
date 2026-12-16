@@ -103,7 +103,11 @@ pub fn fetchTask(alloc: std.mem.Allocator, io: std.Io, cfg: Config, task_id: u64
     });
 
     if (resp.status.class() != .success) {
-        log.warn("ado: fetch task {d} failed HTTP {d}: {s}", .{ task_id, @intFromEnum(resp.status), std.mem.trimEnd(u8, body.written(), "\r\n") });
+        log.warn("ado: fetch task {d} failed HTTP {d}: {s}", .{
+            task_id,
+            @backingInt(resp.status),
+            std.mem.trimEnd(u8, body.written(), "\r\n"),
+        });
         return error.AzureHttpError;
     }
 

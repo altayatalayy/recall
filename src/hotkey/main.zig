@@ -4,7 +4,7 @@
 //! recall-managed attach, or `recall select` at a local shell.
 const std = @import("std");
 const linux = std.os.linux;
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 const recall = @import("recall_shared");
 const active = recall.active;
 const state_db = recall.common_db;
@@ -46,12 +46,9 @@ pub fn main(init: std.process.Init) !void {
 
     const db_path = state_db.defaultPath(alloc, io, env) catch null;
     defer if (db_path) |p| alloc.free(p);
-    const db: ?*c.sqlite3 = if (db_path) |p| state_db.openState(p) catch null else null;
-    defer if (db) |database| {
-        _ = c.sqlite3_close(database);
-    };
-
-    if (db) |database| {
+    var db: ?sqlite.Db = if (db_path) |p| state_db.openState(p) catch null else null;
+    if (db) |*database| {
+        defer database.deinit();
         if (try active.read(alloc, database, pts)) |owned_const| {
             var owned = owned_const;
             defer owned.deinit();
@@ -111,7 +108,7 @@ fn openHotkeyLogAt(alloc: std.mem.Allocator, base: []const u8) !std.Io.File {
 fn managed(
     alloc: std.mem.Allocator,
     io: std.Io,
-    database: *c.sqlite3,
+    database: *sqlite.Db,
     master: i32,
     rec: active.Record,
 ) !void {
@@ -185,7 +182,7 @@ fn ttyPid(master: i32, req: u32) ?i32 {
 /// trust it and return empty, silently breaking shell detection.
 fn commOf(alloc: std.mem.Allocator, pid: i32) !?[]u8 {
     var pbuf: [64]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&pbuf, "/proc/{d}/comm", .{pid}) catch return null;
+    const path = std.fmt.bufPrintSentinel(&pbuf, "/proc/{d}/comm", .{pid}, 0) catch return null;
     const rc = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
     const fd: isize = @bitCast(rc);
     if (fd < 0) return null;

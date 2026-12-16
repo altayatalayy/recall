@@ -1,7 +1,7 @@
 const std = @import("std");
 
 fn requireProgram(b: *std.Build, name: []const u8) void {
-    _ = b.findProgram(&.{name}, &.{}) catch {
+    _ = b.findProgram(.{ .names = &.{name} }) orelse {
         std.debug.print(
             "error: `{s}` is required by recall but was not found in PATH\n",
             .{name},
@@ -16,13 +16,10 @@ pub fn build(b: *std.Build) void {
 
     requireProgram(b, "tmux");
 
-    const sqlite_translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/c/sqlite.h"),
+    const sqlite = b.dependency("sqlite", .{
         .target = target,
         .optimize = optimize,
-    });
-
-    const sqlite_c = sqlite_translate.createModule();
+    }).module("sqlite");
 
     const fzy_dep = b.dependency("fzy", .{});
     const fzy_src = fzy_dep.path("src");
@@ -57,10 +54,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "sqlite_c", .module = sqlite_c },
+            .{ .name = "sqlite", .module = sqlite },
         },
     });
-    shared_mod.linkSystemLibrary("sqlite3", .{});
 
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -68,7 +64,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "sqlite_c", .module = sqlite_c },
+            .{ .name = "sqlite", .module = sqlite },
             .{ .name = "fzy_c", .module = fzy_c },
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "cli", .module = cli_mod },
@@ -93,8 +89,6 @@ pub fn build(b: *std.Build) void {
         .root_module = mod,
     });
 
-    exe.root_module.linkSystemLibrary("sqlite3", .{});
-
     b.installArtifact(exe);
 
     const daemon_mod = b.createModule(.{
@@ -103,7 +97,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "sqlite_c", .module = sqlite_c },
+            .{ .name = "sqlite", .module = sqlite },
             .{ .name = "recall_shared", .module = shared_mod },
         },
     });
@@ -111,11 +105,10 @@ pub fn build(b: *std.Build) void {
         .name = "recall-daemon",
         .root_module = daemon_mod,
     });
-    daemon_exe.root_module.linkSystemLibrary("sqlite3", .{});
     b.installArtifact(daemon_exe);
 
     const run_cmd = b.addRunArtifact(exe);
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
@@ -126,16 +119,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "sqlite_c", .module = sqlite_c },
+            .{ .name = "sqlite", .module = sqlite },
             .{ .name = "recall_shared", .module = shared_mod },
         },
     });
     const hotkey_exe = b.addExecutable(.{ .name = "recall-hotkey", .root_module = hotkey_mod });
-    hotkey_exe.root_module.linkSystemLibrary("sqlite3", .{});
     b.installArtifact(hotkey_exe);
 
     const run_hotkey = b.addRunArtifact(hotkey_exe);
-    if (b.args) |args| run_hotkey.addArgs(args);
+    run_hotkey.addPassthruArgs();
     const run_hotkey_step = b.step("run-hotkey", "Run the hotkey helper");
     run_hotkey_step.dependOn(&run_hotkey.step);
 
@@ -145,11 +137,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "sqlite_c", .module = sqlite_c },
+            .{ .name = "sqlite", .module = sqlite },
         },
     });
     const perf_exe = b.addExecutable(.{ .name = "recall-perf", .root_module = perf_mod });
-    perf_exe.root_module.linkSystemLibrary("sqlite3", .{});
 
     const run_perf = b.addRunArtifact(perf_exe);
     const perf_step = b.step("perf", "Run local performance measurements");
@@ -158,7 +149,6 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{
         .root_module = mod,
     });
-    unit_tests.root_module.linkSystemLibrary("sqlite3", .{});
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
     run_unit_tests.step.dependOn(b.getInstallStep());
@@ -166,14 +156,12 @@ pub fn build(b: *std.Build) void {
     const daemon_tests = b.addTest(.{
         .root_module = daemon_mod,
     });
-    daemon_tests.root_module.linkSystemLibrary("sqlite3", .{});
     const run_daemon_tests = b.addRunArtifact(daemon_tests);
     run_daemon_tests.has_side_effects = true;
 
     const hotkey_tests = b.addTest(.{
         .root_module = hotkey_mod,
     });
-    hotkey_tests.root_module.linkSystemLibrary("sqlite3", .{});
     const run_hotkey_tests = b.addRunArtifact(hotkey_tests);
 
     const test_step = b.step("test", "Run all tests");
@@ -189,12 +177,17 @@ pub fn build(b: *std.Build) void {
         "-t",
         e2e_image,
         "-f",
-        b.pathFromRoot("tests/Dockerfile"),
-        b.pathFromRoot("."),
+        "tests/Dockerfile",
+        ".",
     });
     e2e_build.step.dependOn(b.getInstallStep());
 
-    const e2e_run = b.addSystemCommand(&.{ "docker", "run", "--rm", e2e_image });
+    const e2e_run = b.addSystemCommand(&.{ "docker", "run", "--rm" });
+    // Nix-built executables resolve their loader and shared libraries from the store.
+    if (std.mem.startsWith(u8, b.graph.zig_exe, "/nix/store/")) {
+        e2e_run.addArg("--volume=/nix/store:/nix/store:ro");
+    }
+    e2e_run.addArg(e2e_image);
     e2e_run.step.dependOn(&e2e_build.step);
 
     const e2e_step = b.step("test-e2e", "Run black-box recall binary tests in docker");

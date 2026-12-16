@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("sqlite_c");
 
 const recall = @import("recall_shared");
 const client = recall.client;
@@ -132,11 +131,12 @@ fn takeParsed(parsed: *hosts_cfg.Hosts, id: []const u8) !Transport {
 }
 
 fn deleteHostRows(db_path: [:0]const u8, host: []const u8) void {
-    const database = openState(db_path) catch |err| {
+    var connection = openState(db_path) catch |err| {
         log.warn("daemon[{s}]: cleanup open db failed: {}", .{ host, err });
         return;
     };
-    defer _ = c.sqlite3_close(database);
+    defer connection.deinit();
+    const database = &connection;
     db.deleteHost(database, host) catch |err|
         log.warn("daemon[{s}]: cleanup failed: {}", .{ host, err });
 }
@@ -150,9 +150,11 @@ pub fn run(
 ) !void {
     shutdown.installSignalHandlers();
 
-    const initial_db = try openState(db_path);
-    try db.clearRuntimeDetachSequences(initial_db);
-    _ = c.sqlite3_close(initial_db);
+    {
+        var initial_db = try openState(db_path);
+        defer initial_db.deinit();
+        try db.clearRuntimeDetachSequences(&initial_db);
+    }
 
     var watcher = try ConfigWatcher.init(alloc, io, cfg_path);
     defer watcher.deinit();

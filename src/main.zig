@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 
 const tui = @import("tui/tui.zig");
 const commands = @import("commands.zig");
@@ -26,8 +26,9 @@ pub fn main(init: std.process.Init) !void {
     const db_path = try state_db.defaultPath(alloc, io, env);
     defer alloc.free(db_path);
 
-    const db = try state_db.openState(db_path);
-    defer _ = c.sqlite3_close(db);
+    var connection = try state_db.openState(db_path);
+    defer connection.deinit();
+    const db = &connection;
 
     var out_buf: [4096]u8 = undefined;
     var out_file = std.Io.File.stdout().writer(io, &out_buf);
@@ -238,7 +239,7 @@ fn readTerminalId(alloc: std.mem.Allocator) ![]u8 {
 fn jumpTo(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: *const tmux.Transport,
     name: []const u8,
     inside_tmux: bool,
@@ -268,7 +269,7 @@ fn jumpTo(
 fn managedAttach(
     alloc: std.mem.Allocator,
     io: std.Io,
-    db: *c.sqlite3,
+    db: *sqlite.Db,
     host: *const tmux.Transport,
     name: []const u8,
     here: bool,

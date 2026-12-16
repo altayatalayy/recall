@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("sqlite_c");
+const sqlite = @import("sqlite");
 
 const recall = @import("recall_shared");
 const client = recall.client;
@@ -106,7 +106,7 @@ pub fn hostLoop(
     }
 }
 
-pub fn markOffline(database: *c.sqlite3, host: []const u8, io: std.Io) void {
+pub fn markOffline(database: *sqlite.Db, host: []const u8, io: std.Io) void {
     db.setHostOnline(database, host, false, std.Io.Timestamp.now(io, .real).toSeconds()) catch {};
 }
 
@@ -116,8 +116,9 @@ const openState = recall.openState;
 test "control session is created, hidden from listings, and never persisted" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const database = try openState(":memory:");
-    defer _ = c.sqlite3_close(database);
+    var connection = try openState(":memory:");
+    defer connection.deinit();
+    const database = &connection;
 
     try testutil.start(alloc, io);
     defer testutil.killServer(alloc, io);
