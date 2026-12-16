@@ -1,0 +1,53 @@
+#!/usr/bin/expect -f
+set timeout 12
+log_user 0
+lassign $argv host server session switch_to
+
+proc fail {message} {
+    puts stderr $message
+    exit 1
+}
+
+proc wait_for_session {name} {
+    global server host env timeout
+    set db "$env(XDG_DATA_HOME)/recall/recall.db"
+    set query "SELECT session_name FROM attach_state WHERE host = '$host'"
+    set deadline [expr {[clock seconds] + $timeout}]
+
+    while {[clock seconds] < $deadline} {
+        set clients [exec tmux -L $server list-clients -F {#{client_session}}]
+        if {[lsearch -exact [split $clients "\n"] $name] >= 0 &&
+            [exec sqlite3 -cmd {.timeout 500} $db $query] eq $name} {
+            return
+        }
+        after 100
+    }
+    fail "Expected a client and attach record for $host:$name"
+}
+
+spawn recall select --fallback "$host:$session"
+expect {
+    -exact "\033\[?1049h" {}
+    timeout { fail "Picker did not open" }
+    eof { fail "Picker exited before attach" }
+}
+send "\033"
+wait_for_session $session
+
+if {$switch_to ne ""} {
+    set filter [format {#{==:#{client_session},%s}} $session]
+    set tty [exec tmux -L $server list-clients -f $filter -F {#{client_tty}}]
+    exec tmux -L $server new-session -d -s $switch_to
+    exec tmux -L $server switch-client -c $tty -t =$switch_to
+    wait_for_session $switch_to
+}
+
+send "\002d"
+expect {
+    eof {}
+    timeout { fail "Client did not detach" }
+}
+set result [wait]
+if {[lrange $result 2 end] ne "0 0"} {
+    fail "Recall failed: $result"
+}

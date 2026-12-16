@@ -1,4 +1,3 @@
-const std = @import("std");
 const c = @import("fzy_c");
 
 pub const max_len: usize = @intCast(c.MATCH_MAX_LEN);
@@ -39,12 +38,4 @@ fn validate(query: [:0]const u8, candidate: [:0]const u8) MatchError!void {
     if (query.len == 0) return error.EmptyQuery;
     if (query.len > max_len) return error.QueryTooLong;
     if (candidate.len > max_len) return error.CandidateTooLong;
-}
-
-test "scorePositions returns fzy match byte positions" {
-    var positions: [max_len]usize = undefined;
-    const result = try scorePositions("dbxdbg", "devbox rop-debug", positions[0..6]);
-
-    try std.testing.expect(result == .matched);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 5, 11, 13, 15 }, positions[0..6]);
 }

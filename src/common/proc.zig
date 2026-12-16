@@ -89,7 +89,7 @@ test "runStatus ignores stdout and captures stderr" {
     try std.testing.expectEqualStrings("err", res.stderr);
 }
 
-test "runStatus does not allocate for empty stderr" {
+test "runStatus returns empty stderr for a silent command" {
     var res = try runStatus(std.testing.allocator, std.testing.io, &.{"true"});
     defer res.deinit(std.testing.allocator);
 

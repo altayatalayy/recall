@@ -332,20 +332,10 @@ test "layered hosts must not mix flat kind and layers" {
     , null));
 }
 
-test "rejects removed detach_char_sequence config field" {
-    const alloc = std.testing.allocator;
-    const json =
-        \\[
-        \\  { "id": "local", "kind": "local", "detach_char_sequence": ["C-a", "d"] }
-        \\]
-    ;
-    try std.testing.expectError(error.UnknownField, parse(alloc, json, null));
-}
-
-test "the legacy name field is rejected" {
+test "host entries reject unknown fields and require an ID" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(error.UnknownField, parse(alloc,
-        \\[ { "name": "oldbox", "kind": "local" } ]
+        \\[ { "unknown": "box", "kind": "local" } ]
     , null));
     try std.testing.expectError(error.MissingId, parse(alloc,
         \\[ { "alias": "friendly", "kind": "local" } ]

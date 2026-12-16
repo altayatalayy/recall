@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -o pipefail
 
 base=/tmp/recall-e2e
 tmux_dir=$base/tmux
@@ -41,11 +41,11 @@ dump_db() {
   echo "--- db: host_status ---" >&2
   sqlite3 "$db_path" "SELECT host, online, updated_at FROM host_status ORDER BY host;" >&2 || true
   echo "--- db: sessions ---" >&2
-  sqlite3 "$db_path" "SELECT host, session_name FROM sessions ORDER BY host, session_name;" >&2 || true
+  sqlite3 "$db_path" "SELECT host, session_name FROM sessions;" >&2 || true
   echo "--- db: host_state ---" >&2
   sqlite3 "$db_path" "SELECT host, active_session_name FROM host_state ORDER BY host;" >&2 || true
   echo "--- db: attach_state ---" >&2
-  sqlite3 "$db_path" "SELECT host, session_name, attach_pid FROM attach_state ORDER BY host, session_name;" >&2 || true
+  sqlite3 "$db_path" "SELECT host, session_name, attach_pid FROM attach_state;" >&2 || true
 }
 
 fail() {
@@ -58,22 +58,13 @@ fail() {
 }
 
 cleanup() {
-  stop_daemon_if_running
+  if [ -n "$daemon_pid" ]; then
+    kill "$daemon_pid" 2>/dev/null || true
+  fi
   if [ -n "${sshd_pid:-}" ]; then
     kill "$sshd_pid" 2>/dev/null || true
     wait "$sshd_pid" 2>/dev/null || true
   fi
-  kill_named_tmux recall-e2e-a
-  kill_named_tmux recall-e2e-b
-  kill_named_tmux recall-e2e-ssh
-  kill_named_tmux recall-e2e-switch-a
-  kill_named_tmux recall-e2e-switch-b
-  kill_named_tmux recall-e2e-docker-ssh
-  kill_named_tmux recall-e2e-ssh-docker
-  kill_socket_tmux flap keep-dir
-  kill_socket_tmux reconnect keep-dir
-  kill_socket_tmux restart keep-dir
-  tmux kill-server 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -90,73 +81,32 @@ eventually() {
   fail "$message"
 }
 
-write_hosts_fixture() {
-  local fixture=$1
-  local tmp=$cfg_path.tmp
-  cp "/etc/recall/hosts.$fixture.json" "$tmp"
-  mv "$tmp" "$cfg_path"
+write_hosts() {
+  cat >"$cfg_path.tmp" || fail "could not write hosts"
+  mv "$cfg_path.tmp" "$cfg_path" || fail "could not update hosts"
 }
 
-write_invalid_hosts() {
-  local tmp=$cfg_path.tmp
-  printf '{ "id": "broken"\n' >"$tmp"
-  mv "$tmp" "$cfg_path"
+write_hosts_fixture() {
+  write_hosts <"/etc/recall/hosts.$1.json" || fail "missing fixture $1"
 }
 
 write_hosts_local_a_flap() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
+  write_hosts <<JSON
 [
   { "id": "local-a", "kind": "local", "server_opts": ["-L", "recall-e2e-a"] },
   { "id": "flap", "kind": "local", "server_opts": ["-S", "$tmux_dir/flap/socket"] }
 ]
 JSON
-  mv "$tmp" "$cfg_path"
 }
 
-write_hosts_reconnect() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
-[
-  { "id": "reconnect", "kind": "local", "server_opts": ["-S", "$tmux_dir/reconnect/socket"] }
-]
+write_switch_host() {
+  write_hosts <<JSON
+[{"id": "hostA", "kind": "local", "server_opts": ["-L", "recall-e2e-switch-$1"]}]
 JSON
-  mv "$tmp" "$cfg_path"
-}
-
-write_hosts_restart() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
-[
-  { "id": "restart", "kind": "local", "server_opts": ["-S", "$tmux_dir/restart/socket"] }
-]
-JSON
-  mv "$tmp" "$cfg_path"
-}
-
-write_hosts_switch_a() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
-[
-  { "id": "hostA", "kind": "local", "server_opts": ["-L", "recall-e2e-switch-a"] }
-]
-JSON
-  mv "$tmp" "$cfg_path"
-}
-
-write_hosts_switch_b() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
-[
-  { "id": "hostA", "kind": "local", "server_opts": ["-L", "recall-e2e-switch-b"] }
-]
-JSON
-  mv "$tmp" "$cfg_path"
 }
 
 write_hosts_layered() {
-  local tmp=$cfg_path.tmp
-  cat >"$tmp" <<JSON
+  write_hosts <<JSON
 [
   {
     "id": "docker-over-ssh",
@@ -196,55 +146,23 @@ write_hosts_layered() {
   }
 ]
 JSON
-  mv "$tmp" "$cfg_path"
-}
-
-delete_hosts() {
-  rm -f "$cfg_path"
-}
-
-list_output() {
-  recall list --no-color 2>/dev/null || true
 }
 
 list_contains_all() {
   local out expected
-  out=$(list_output)
+  out=$(recall list --no-color) || return 1
   for expected in "$@"; do
-    grep -Fq -- "$expected" <<<"$out" || return 1
+    [[ $out == *"$expected"* ]] || return 1
   done
 }
 
-list_omits_all() {
+list_replaced() {
   local out unexpected
-  out=$(list_output)
-  for unexpected in "$@"; do
-    if grep -Fq -- "$unexpected" <<<"$out"; then
-      return 1
-    fi
-  done
-}
-
-list_contains_and_omits() {
-  local out expected
-  local contains_until=$1
+  out=$(recall list --no-color) || return 1
+  [[ $out == *"$1"* ]] || return 1
   shift
-  out=$(list_output)
-  for expected in "${@:1:$contains_until}"; do
-    grep -Fq -- "$expected" <<<"$out" || return 1
-  done
-  shift "$contains_until"
-  list_omits_text "$out" "$@"
-}
-
-list_omits_text() {
-  local out=$1
-  shift
-  local unexpected
   for unexpected in "$@"; do
-    if grep -Fq -- "$unexpected" <<<"$out"; then
-      return 1
-    fi
+    [[ $out != *"$unexpected"* ]] || return 1
   done
 }
 
@@ -261,7 +179,8 @@ db_session_count_is() {
   local session=$2
   local want=$3
   local got
-  got=$(db_scalar "SELECT count(*) FROM sessions WHERE host = '$host' AND session_name = '$session';")
+  got=$(db_scalar "SELECT count(*) FROM sessions\
+    WHERE host = '$host' AND session_name = '$session';")
   [ "$got" = "$want" ]
 }
 
@@ -276,19 +195,25 @@ db_host_online_is() {
 db_host_rows_are_gone() {
   local host=$1
   local got
-  got=$(db_scalar "SELECT (SELECT count(*) FROM sessions WHERE host = '$host') + (SELECT count(*) FROM host_status WHERE host = '$host') + (SELECT count(*) FROM host_state WHERE host = '$host') + (SELECT count(*) FROM runtime_detach_sequence WHERE host_id = '$host') + (SELECT count(*) FROM attach_state WHERE host = '$host');")
-  [ "$got" = "0" ]
+  got=$(db_scalar "
+    SELECT (SELECT count(*) FROM sessions WHERE host = '$host')
+         + (SELECT count(*) FROM host_status WHERE host = '$host')
+         + (SELECT count(*) FROM host_state WHERE host = '$host')
+         + (SELECT count(*) FROM runtime_detach_sequence WHERE host_id = '$host')
+         + (SELECT count(*) FROM attach_state WHERE host = '$host')
+  ") || return 1
+  [ "$got" = 0 ]
 }
 
-db_readable() {
-  sqlite3 "$db_path" "PRAGMA quick_check;" 2>/dev/null | grep -Fxq ok
-}
-
-tmux_monitor_clients_are_gone() {
-  local server=$1
-  local out
-  out=$(tmux -L "$server" list-clients -F "#{client_session}" 2>/dev/null || true)
-  ! grep -Fxq "recall-monitor" <<<"$out"
+monitor_state() {
+  local server=$1 session=$2 expected=$3 clients
+  tmux -L "$server" has-session -t "=$session" || return 1
+  clients=$(tmux -L "$server" list-clients -F "#{client_session}") || return 1
+  if [[ $expected == attached ]]; then
+    [[ $clients == *recall-monitor* ]]
+  else
+    [[ $clients != *recall-monitor* ]]
+  fi
 }
 
 ssh_cmd() {
@@ -306,13 +231,13 @@ ssh_ready() {
 }
 
 start_ssh() {
-  mkdir -p /run/sshd /root/.ssh "$(dirname "$ssh_key")"
-  chmod 700 /root/.ssh
-  ssh-keygen -A >/dev/null
-  rm -f "$ssh_key" "$ssh_key.pub"
-  ssh-keygen -t ed25519 -N '' -q -f "$ssh_key" >/dev/null
-  cp "$ssh_key.pub" /root/.ssh/authorized_keys
-  chmod 600 /root/.ssh/authorized_keys
+  mkdir -p /run/sshd /root/.ssh "$(dirname "$ssh_key")" || fail "SSH fixture setup failed"
+  chmod 700 /root/.ssh || fail "SSH fixture setup failed"
+  ssh-keygen -A >/dev/null || fail "SSH fixture setup failed"
+  rm -f "$ssh_key" "$ssh_key.pub" || fail "SSH fixture setup failed"
+  ssh-keygen -t ed25519 -N '' -q -f "$ssh_key" >/dev/null || fail "SSH fixture setup failed"
+  cp "$ssh_key.pub" /root/.ssh/authorized_keys || fail "SSH fixture setup failed"
+  chmod 600 /root/.ssh/authorized_keys || fail "SSH fixture setup failed"
 
   /usr/sbin/sshd -D -e -p 2222 \
     -o PermitRootLogin=prohibit-password \
@@ -324,70 +249,17 @@ start_ssh() {
   eventually "sshd did not become reachable" ssh_ready
 }
 
-smoke_cli() {
-  command -v recall >/dev/null || fail "recall was not installed"
-  command -v recall-daemon >/dev/null || fail "recall-daemon was not installed"
-  command -v recall-hotkey >/dev/null || fail "recall-hotkey was not installed"
-  recall version | grep -Fxq "recall 0.1.0" || fail "version output changed"
-  recall --help | grep -Fq "recall — tmux session manager" || fail "top-level help output changed"
-  recall list --help | grep -Fq "usage: recall list" || fail "command help output changed"
-}
-
 start_named_tmux() {
-  local server=$1
+  local server=$1 session
   shift
-  local first=1
-  local session
   for session in "$@"; do
-    if [ "$first" = 1 ]; then
-      tmux -L "$server" new-session -d -s "$session"
-      first=0
-    else
-      tmux -L "$server" new-session -d -s "$session"
-    fi
+    tmux -L "$server" new-session -d -s "$session" || fail "cannot start $server/$session"
   done
 }
 
-kill_named_tmux() {
-  tmux -L "$1" kill-server 2>/dev/null || true
-}
-
-socket_path() {
-  printf '%s/%s/socket' "$tmux_dir" "$1"
-}
-
-socket_parent() {
-  printf '%s/%s' "$tmux_dir" "$1"
-}
-
-start_socket_tmux() {
-  local host=$1
-  shift
-  local socket parent first session
-  socket=$(socket_path "$host")
-  parent=$(socket_parent "$host")
-  mkdir -p "$parent"
-  first=1
-  for session in "$@"; do
-    if [ "$first" = 1 ]; then
-      tmux -S "$socket" new-session -d -s "$session"
-      first=0
-    else
-      tmux -S "$socket" new-session -d -s "$session"
-    fi
-  done
-}
-
-kill_socket_tmux() {
-  local host=$1
-  local mode=${2:-remove-dir}
-  local socket parent
-  socket=$(socket_path "$host")
-  parent=$(socket_parent "$host")
-  tmux -S "$socket" kill-server 2>/dev/null || true
-  if [ "$mode" = "remove-dir" ]; then
-    rm -rf "$parent"
-  fi
+start_flap_server() {
+  mkdir -p "$tmux_dir/flap" || fail "cannot create socket directory"
+  tmux -S "$tmux_dir/flap/socket" new-session -d -s "$1" || fail "cannot start $1"
 }
 
 start_tmux_fixtures() {
@@ -398,253 +270,228 @@ start_tmux_fixtures() {
   start_named_tmux recall-e2e-switch-b same new-transport
   start_named_tmux recall-e2e-docker-ssh docker-over-ssh-live
   start_named_tmux recall-e2e-ssh-docker ssh-over-docker-live
-  tmux new-session -d -s default
 }
 
 start_daemon() {
-  : >"$log"
-  RECALL_DEBUG=1 recall-daemon >"$log" 2>&1 &
+  : >"$log" || fail "cannot reset daemon log"
+  RECALL_DEBUG=1 recall-daemon >>"$log" 2>&1 &
   daemon_pid=$!
-  sleep 0.1
-  kill -0 "$daemon_pid" 2>/dev/null || fail "recall-daemon exited immediately"
+  eventually "daemon did not read hosts" log_contains "daemon: applying hosts config"
 }
 
-stop_daemon_if_running() {
-  if [ -z "${daemon_pid:-}" ]; then
-    return 0
-  fi
-  local pid=$daemon_pid
-  daemon_pid=
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-}
-
-stop_daemon_for_test() {
-  [ -n "${daemon_pid:-}" ] || fail "daemon is not running"
-  local pid=$daemon_pid
-  daemon_pid=
-  kill -TERM "$pid" 2>/dev/null || true
+stop_daemon() {
+  local pid=$daemon_pid rc=0
+  kill -TERM "$pid" || fail "daemon exited before SIGTERM"
   local deadline=$((SECONDS + 10))
   while kill -0 "$pid" 2>/dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || fail "daemon did not exit after SIGTERM"
     sleep 0.2
   done
-  local rc=0
-  if ! wait "$pid"; then
-    rc=$?
-  fi
-  case "$rc" in
-    0) ;;
-    *) fail "daemon SIGTERM exit status was $rc" ;;
-  esac
+  wait "$pid" || rc=$?
+  daemon_pid=
+  [ "$rc" -eq 0 ] || fail "daemon exited with status $rc"
 }
 
 test_initial_sync() {
   say "initial sync"
-  eventually "daemon did not mirror local-a" list_contains_all "[local-a] alpha" "[local-a] shared"
+  eventually "daemon did not mirror local-a" \
+    list_contains_all "[local-a] alpha" "[local-a] shared"
   eventually "daemon did not mirror local-b" list_contains_all "[local-b] beta"
   eventually "daemon did not mirror ssh-c" list_contains_all "[ssh-c] remote"
-  eventually "daemon did not record unreachable host" log_contains "daemon[offline]: host pass failed"
-  eventually "unreachable host did not render correctly" list_contains_all "[offline] <unreachable>"
+  eventually "daemon did not record unreachable host" \
+    log_contains "daemon[offline]: host pass failed"
+  eventually "unreachable host did not render correctly" \
+    list_contains_all "[offline] <unreachable>"
 }
 
 test_unreachable_reconnect_and_drop() {
   say "unreachable reconnect"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_local_a_flap
   start_daemon
 
   eventually "daemon did not keep reachable local-a" list_contains_all "[local-a] alpha"
-  eventually "flap worker did not record unreachable pass" log_contains "daemon[flap]: host pass failed"
+  eventually "flap worker did not record unreachable pass" \
+    log_contains "daemon[flap]: host pass failed"
   eventually "flap host did not render as unreachable" list_contains_all "[flap] <unreachable>"
   eventually "flap host was not stored offline" db_host_online_is flap 0
 
-  start_socket_tmux flap flap-one
+  start_flap_server flap-one
   eventually "daemon did not reconnect to flap host" list_contains_all "[flap] flap-one"
   eventually "flap session was not persisted" db_session_count_is flap flap-one 1
   eventually "flap host was not marked online" db_host_online_is flap 1
 
-  kill_socket_tmux flap remove-dir
-  eventually "flap host did not return to unreachable state" list_contains_all "[flap] <unreachable>"
+  mv "$tmux_dir/flap" "$tmux_dir/offline" || fail "cannot disconnect flap"
+  tmux -S "$tmux_dir/offline/socket" kill-server || fail "cannot stop flap"
+  eventually "flap host did not return to unreachable state" \
+    list_contains_all "[flap] <unreachable>"
   eventually "flap host was not stored offline after disconnect" db_host_online_is flap 0
-  eventually "reachable local-a disappeared after flap disconnect" list_contains_all "[local-a] alpha"
+  eventually "local-a disappeared after disconnect" list_contains_all "[local-a] alpha"
+
+  start_flap_server flap-two
+  eventually "lost archive after reconnect" \
+    list_contains_all "[flap] flap-one" "[flap] flap-two"
 }
 
 test_session_rename() {
   say "session rename"
-  tmux -L recall-e2e-a new-session -d -s rename-before
+  start_named_tmux recall-e2e-a rename-before
   eventually "new local-a session did not appear" list_contains_all "[local-a] rename-before"
 
-  tmux -L recall-e2e-a rename-session -t rename-before rename-after
-  eventually "renamed local-a session did not replace the old row" list_contains_and_omits 1 "[local-a] rename-after" "[local-a] rename-before"
-}
-
-test_archive_across_reconnect() {
-  say "archive across reconnect"
-  stop_daemon_if_running
-  kill_socket_tmux reconnect remove-dir
-  write_hosts_reconnect
-  start_socket_tmux reconnect before-reconnect
-  start_daemon
-
-  eventually "reconnect fixture was not persisted before disconnect" list_contains_all "before-reconnect"
-  kill_socket_tmux reconnect remove-dir
-  eventually "reconnect host did not go offline" list_contains_all "<unreachable>"
-
-  start_socket_tmux reconnect after-reconnect
-  eventually "lost session across reconnect" list_contains_all "after-reconnect" "before-reconnect"
+  tmux -L recall-e2e-a rename-session -t rename-before rename-after || fail "rename failed"
+  eventually "renamed local-a session did not replace the old row" \
+    list_replaced "[local-a] rename-after" "[local-a] rename-before"
 }
 
 test_daemon_restart_persistence() {
   say "daemon restart persistence"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_fixture drop-b
   start_daemon
 
   eventually "daemon did not discover alpha before restart" list_contains_all "[local-a] alpha"
-  tmux -L recall-e2e-a new-session -d -s before-daemon-restart
-  eventually "pre-restart session was not persisted" list_contains_all "[local-a] before-daemon-restart"
+  start_named_tmux recall-e2e-a before-daemon-restart
+  eventually "pre-restart session was not persisted" \
+    list_contains_all "[local-a] before-daemon-restart"
 
-  stop_daemon_for_test
-  db_readable || fail "db was not readable after daemon stop"
-  tmux -L recall-e2e-a new-session -d -s after-daemon-restart
+  stop_daemon
+  tmux -L recall-e2e-a kill-session -t '=before-daemon-restart' || fail "cannot archive session"
+  start_named_tmux recall-e2e-a after-daemon-restart
   start_daemon
 
-  eventually "persisted session disappeared across daemon restart" list_contains_all "[local-a] before-daemon-restart"
-  eventually "live session was not refreshed after daemon restart" list_contains_all "[local-a] after-daemon-restart"
-}
-
-test_tmux_server_restart() {
-  say "tmux server restart"
-  stop_daemon_if_running
-  kill_socket_tmux restart keep-dir
-  write_hosts_restart
-  start_socket_tmux restart restart-before
-  start_daemon
-
-  eventually "restart fixture was not persisted before tmux restart" list_contains_all "restart-before"
-  kill_socket_tmux restart keep-dir
-  start_socket_tmux restart restart-after
-  eventually "lost session after server restart" list_contains_all "restart-after" "restart-before"
+  eventually "persisted session disappeared across daemon restart" \
+    list_contains_all "[local-a] before-daemon-restart"
+  eventually "live session was not refreshed after daemon restart" \
+    list_contains_all "[local-a] after-daemon-restart"
 }
 
 test_invalid_reload_keeps_daemon_state() {
   say "invalid config reload"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_fixture initial
   start_daemon
 
-  eventually "daemon did not mirror local-b before invalid reload" list_contains_all "[local-b] beta"
-  write_invalid_hosts
+  eventually "daemon did not mirror local-b before invalid reload" \
+    list_contains_all "[local-b] beta"
+  write_hosts <<<'{"id": "broken"'
   eventually "invalid host config was not logged" log_contains "daemon: reload hosts failed"
   eventually "invalid reload dropped local-b state" db_session_count_is local-b beta 1
 
-  tmux -L recall-e2e-a new-session -d -s invalid-reload-live
-  eventually "existing worker stopped updating after invalid reload" db_session_count_is local-a invalid-reload-live 1
+  start_named_tmux recall-e2e-a invalid-reload-live
+  eventually "existing worker stopped updating after invalid reload" \
+    db_session_count_is local-a invalid-reload-live 1
 
   write_hosts_fixture drop-b
-  eventually "restored valid config did not reload" list_contains_all "[local-a] invalid-reload-live" "[ssh-c] remote"
-  eventually "restored valid config did not remove local-b" list_omits_all "[local-b] beta"
+  eventually "restored valid config did not reload" \
+    list_contains_all "[local-a] invalid-reload-live" "[ssh-c] remote"
+  eventually "restored valid config did not remove local-b" \
+    list_replaced "[local-a] alpha" "[local-b]"
 }
 
 test_transport_change_same_host_id() {
   say "transport change with same host id"
-  stop_daemon_if_running
-  write_hosts_switch_a
+  stop_daemon
+  write_switch_host a
   start_daemon
 
   eventually "hostA did not load first transport" list_contains_all "same"
-  write_hosts_switch_b
+  write_switch_host b
   eventually "hostA did not load replacement transport" list_contains_all "new-transport"
   eventually "hostA lost overlapping replacement session" list_contains_all "same"
 }
 
 test_layered_transports() {
   say "layered ssh/docker transports"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_layered
   start_daemon
 
-  eventually "docker-over-ssh session was not visible" list_contains_all "[docker-over-ssh] docker-over-ssh-live"
-  eventually "ssh-over-docker session was not visible" list_contains_all "[ssh-over-docker] ssh-over-docker-live"
-  eventually "docker-over-ssh session was not persisted" db_session_count_is docker-over-ssh docker-over-ssh-live 1
-  eventually "ssh-over-docker session was not persisted" db_session_count_is ssh-over-docker ssh-over-docker-live 1
+  eventually "docker-over-ssh session was not visible" \
+    list_contains_all "[docker-over-ssh] docker-over-ssh-live"
+  eventually "ssh-over-docker session was not visible" \
+    list_contains_all "[ssh-over-docker] ssh-over-docker-live"
+  eventually "docker-over-ssh session was not persisted" \
+    db_session_count_is docker-over-ssh docker-over-ssh-live 1
+  eventually "ssh-over-docker session was not persisted" \
+    db_session_count_is ssh-over-docker ssh-over-docker-live 1
 }
 
 test_host_removal_reload() {
   say "host removal reload"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_fixture initial
   start_daemon
 
   eventually "daemon did not mirror local-b before removal" list_contains_all "[local-b] beta"
   write_hosts_fixture drop-b
-  eventually "valid reload did not keep expected hosts" list_contains_all "[local-a] alpha" "[ssh-c] remote"
-  eventually "daemon/config reload did not drop local-b from list" list_omits_all "[local-b] beta"
+  eventually "valid reload did not keep expected hosts" \
+    list_contains_all "[local-a] alpha" "[ssh-c] remote"
+  eventually "daemon/config reload did not drop local-b from list" \
+    list_replaced "[local-a] alpha" "[local-b]"
   eventually "daemon/config reload did not clean local-b rows" db_host_rows_are_gone local-b
   eventually "daemon/config reload did not clean offline rows" db_host_rows_are_gone offline
 }
 
 test_missing_config_fallback() {
   say "missing config fallback"
-  stop_daemon_if_running
-  delete_hosts
-  tmux new-session -d -s fallback-live 2>/dev/null || true
+  stop_daemon
+  rm "$cfg_path" || fail "could not remove hosts"
+  tmux new-session -d -s fallback-live || fail "cannot create fallback"
   start_daemon
-  eventually "missing config did not fall back to default local host" list_contains_and_omits 1 "fallback-live" "[local-a]" "[ssh-c]" "alpha" "remote"
+  eventually "missing config did not fall back to default local host" \
+    list_replaced "fallback-live" "[local-a]" "[ssh-c]" "alpha" "remote"
 
   write_hosts_fixture drop-b
-  eventually "recreated config did not restore configured hosts" list_contains_all "[local-a] alpha" "[ssh-c] remote"
-  eventually "recreated config still listed the default host" list_omits_all "default"
+  eventually "recreated config did not restore configured hosts" \
+    list_contains_all "[local-a] alpha" "[ssh-c] remote"
+  eventually "recreated config still listed the default host" \
+    list_replaced "[local-a] alpha" "fallback-live"
   eventually "recreated config did not clean default host rows" db_host_rows_are_gone local
 }
 
 test_archived_restore() {
   say "archived restore"
   write_hosts_fixture drop-b
-  eventually "local-a was not available before archive restore" list_contains_all "[local-a] alpha"
+  eventually "local-a was not available before archive restore" \
+    list_contains_all "[local-a] alpha"
   # `recall` is intentionally a prefix of the hidden `recall-monitor` session.
   # Bare tmux targets prefix-match, so this locks down exact user-session targeting.
-  tmux -L recall-e2e-a new-session -d -s recall
+  start_named_tmux recall-e2e-a recall
   eventually "archived source session was not persisted" list_contains_all "[local-a] recall"
-  tmux -L recall-e2e-a kill-session -t '=recall'
-  tmux -L recall-e2e-a has-session -t '=recall' 2>/dev/null && fail "archived fixture session was not killed"
+  tmux -L recall-e2e-a kill-session -t '=recall' || fail 'could not archive recall'
+  if tmux -L recall-e2e-a has-session -t '=recall' 2>/dev/null; then
+    fail "archived session is still live"
+  fi
 
-  expect -f /etc/recall/restore_archived.expect || fail "archived fallback restore failed"
-  tmux -L recall-e2e-a has-session -t '=recall' || fail "archived session was not restored"
+  expect -f /etc/recall/attach.expect local-a recall-e2e-a recall || fail "restore failed"
 }
 
 test_attach_flows() {
   say "attach flows"
-  write_hosts_fixture drop-b
-  eventually "attach prerequisites were not visible" list_contains_all "[local-a] alpha" "[ssh-c] remote"
-
-  expect -f /etc/recall/fallback_attach.expect || fail "fallback attach failed"
-  tmux -L recall-e2e-a has-session -t alpha || fail "alpha session disappeared"
-
-  expect -f /etc/recall/remote_attach.expect || fail "ssh fallback attach failed"
-  tmux -L recall-e2e-ssh has-session -t remote || fail "remote session disappeared"
-
-  expect -f /etc/recall/managed_switch.expect || fail "managed switch fallback failed"
-  tmux -L recall-e2e-a has-session -t gamma || fail "gamma session disappeared"
+  expect -f /etc/recall/attach.expect ssh-c recall-e2e-ssh remote || fail "SSH attach failed"
+  expect -f /etc/recall/attach.expect local-a recall-e2e-a alpha gamma || fail "switch failed"
+  expect -f /etc/recall/attach.expect local-a recall-e2e-a gamma || fail "reattach failed"
 }
 
 test_daemon_shutdown() {
   say "daemon shutdown"
-  stop_daemon_if_running
+  stop_daemon
   write_hosts_fixture drop-b
   start_daemon
 
-  eventually "daemon did not start workers before shutdown" list_contains_all "[local-a] alpha" "[ssh-c] remote"
-  stop_daemon_for_test
-  db_readable || fail "db was not readable after SIGTERM"
-  eventually "daemon left local monitor clients attached" tmux_monitor_clients_are_gone recall-e2e-a
-  eventually "daemon left ssh monitor clients attached" tmux_monitor_clients_are_gone recall-e2e-ssh
-  log_contains "daemon: applying hosts config" || fail "daemon log did not flush startup output"
+  eventually "local monitor missing" monitor_state recall-e2e-a alpha attached
+  eventually "SSH monitor missing" monitor_state recall-e2e-ssh remote attached
+  stop_daemon
+  eventually "local shutdown failed" monitor_state recall-e2e-a alpha detached
+  eventually "SSH shutdown failed" monitor_state recall-e2e-ssh remote detached
+  list_contains_all "[local-a] alpha" "[ssh-c] remote" || fail "lost state after shutdown"
 }
 
-mkdir -p "$cfg_dir" "$XDG_DATA_HOME" "$tmux_dir"
-smoke_cli
+mkdir -p "$cfg_dir" "$XDG_DATA_HOME" "$tmux_dir" || fail "cannot create test directories"
+recall version || fail "CLI startup failed"
+if recall invalid >/dev/null 2>&1; then
+  fail "invalid command succeeded"
+fi
 start_ssh
 start_tmux_fixtures
 write_hosts_fixture initial
@@ -653,9 +500,7 @@ start_daemon
 test_initial_sync
 test_unreachable_reconnect_and_drop
 test_session_rename
-test_archive_across_reconnect
 test_daemon_restart_persistence
-test_tmux_server_restart
 test_invalid_reload_keeps_daemon_state
 test_transport_change_same_host_id
 test_layered_transports

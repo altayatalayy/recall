@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 [ "${1:-}" = exec ] || {
   echo "fake docker: only exec is supported" >&2
@@ -8,15 +7,16 @@ set -euo pipefail
 shift
 
 case "${1:-}" in
-  -i|-it) shift ;;
-  *)
-    echo "fake docker: expected -i or -it" >&2
-    exit 2
-    ;;
+-i | -it) shift ;;
+*)
+  echo "fake docker: expected -i or -it" >&2
+  exit 2
+  ;;
 esac
 
 env_args=()
 while [ "${1:-}" = -e ]; do
+  [ "$#" -ge 2 ] || exit 2
   env_args+=("$2")
   shift 2
 done
@@ -25,7 +25,6 @@ done
   echo "fake docker: missing target or command" >&2
   exit 2
 }
-target=$1
 shift
 
-RECALL_FAKE_DOCKER_TARGET=$target exec env "${env_args[@]}" "$@"
+exec env "${env_args[@]}" "$@"
