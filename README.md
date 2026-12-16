@@ -140,9 +140,8 @@ require a running Docker Engine. Zig fetches the pinned libraries from
 ```sh
 zig build test      # source unit/integration tests
 zig build test-e2e  # Docker black-box tests
-zig build perf      # local perf counters: time, allocations, SQLite, processes
+zig build perf      # measure time, allocations and SQL statements
 ```
 
 For comparison runs, prefer `zig build perf -Doptimize=ReleaseFast`. Track
-allocation count/bytes, SQLite statements, child process count, and wall time;
-external SSH/Docker/network behavior belongs in E2E or manual profiling.
+allocation count/bytes, SQLite statements and wall time.
