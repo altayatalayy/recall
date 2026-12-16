@@ -132,27 +132,10 @@ test "control session is created, hidden from listings, and never persisted" {
     try std.testing.expect(state.sessions.getPtr("work") != null);
     try std.testing.expect(state.sessions.getPtr(client.monitor_session_name) == null);
 
-    const names = (try client.liveSessionNames(
-        alloc,
-        io,
-        &testutil.transport,
-    )) orelse return error.TestUnexpectedResult;
-    defer {
-        for (names) |n| alloc.free(n);
-        alloc.free(names);
-    }
-    try std.testing.expect(contains(names, "work"));
-    try std.testing.expect(!contains(names, client.monitor_session_name));
-
     var rec = Reconciler.init(alloc, io, database, &testutil.transport);
     defer rec.deinit();
     try rec.reconcile();
     var work = (try db.loadSession(alloc, database, "test", "work")) orelse return error.TestUnexpectedResult;
     work.deinit(alloc);
     try std.testing.expect((try db.loadSession(alloc, database, "test", client.monitor_session_name)) == null);
-}
-
-fn contains(names: []const []u8, needle: []const u8) bool {
-    for (names) |n| if (std.mem.eql(u8, n, needle)) return true;
-    return false;
 }

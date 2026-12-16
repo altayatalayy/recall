@@ -221,7 +221,7 @@ fn benchTmuxSnapshot(alloc: std.mem.Allocator, io: std.Io, iterations: usize) !u
         {
             var snapshot = (try client.getSessionSnapshot(alloc, io, &tmux_testutil.transport)) orelse return error.TmuxUnavailable;
             defer snapshot.deinit(alloc);
-            checksum += snapshot.live.len;
+            checksum += snapshot.live.count();
             checksum += snapshot.state.sessions.count();
             checksum += snapshot.state.active_session_name.len;
         }

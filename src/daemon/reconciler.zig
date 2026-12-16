@@ -15,7 +15,7 @@ pub const Reconciler = struct {
     io: std.Io,
     db: *sqlite.Db,
     transport: *const Transport,
-    known: std.StringHashMap([]u8),
+    known: client.LiveSessions,
     state_db: ?*StateDb = null,
 
     pub fn init(
@@ -29,7 +29,7 @@ pub const Reconciler = struct {
             .io = io,
             .db = database,
             .transport = transport,
-            .known = std.StringHashMap([]u8).init(alloc),
+            .known = client.LiveSessions.init(alloc),
         };
     }
 
@@ -45,7 +45,7 @@ pub const Reconciler = struct {
     }
 
     pub fn deinit(self: *Reconciler) void {
-        self.deinitKnown();
+        client.freeLiveSessions(&self.known);
     }
 
     pub fn recoverDb(self: *Reconciler) void {
@@ -62,40 +62,18 @@ pub const Reconciler = struct {
             self.transport,
         )) orelse return;
         defer snapshot.deinit(self.alloc);
-        const live = snapshot.live;
 
-        var added_count: usize = 0;
-        var renamed_count: usize = 0;
-        for (live) |session| {
-            const known_name = self.known.get(session.id);
-            if (known_name == null) {
-                added_count += 1;
-                log.info("daemon[{s}]: session added: {s}", .{ self.transport.id, session.name });
-                continue;
-            }
-            if (!std.mem.eql(u8, known_name.?, session.name)) {
-                renamed_count += 1;
-                try db.deleteSession(self.db, self.transport.id, known_name.?);
-                try db.deleteRuntimeDetachSequence(self.db, self.transport.id, known_name.?);
-            }
-        }
-        if (added_count != 0 or renamed_count != 0) {
-            log.info(
-                "daemon[{s}]: reconciled {d} live session(s), {d} added, {d} renamed",
-                .{ self.transport.id, live.len, added_count, renamed_count },
-            );
+        var sessions = snapshot.live.iterator();
+        while (sessions.next()) |session| {
+            const previous = self.known.get(session.key_ptr.*) orelse continue;
+            if (std.mem.eql(u8, previous, session.value_ptr.*)) continue;
+
+            try db.deleteSession(self.db, self.transport.id, previous);
+            try db.deleteRuntimeDetachSequence(self.db, self.transport.id, previous);
         }
 
-        self.deinitKnown();
-        self.known = std.StringHashMap([]u8).init(self.alloc);
-        for (live) |session| {
-            try self.known.put(
-                try self.alloc.dupe(u8, session.id),
-                try self.alloc.dupe(u8, session.name),
-            );
-        }
-
-        if (live.len == 0) return;
+        std.mem.swap(client.LiveSessions, &self.known, &snapshot.live);
+        if (self.known.count() == 0) return;
 
         var detach_key_err: ?anyerror = null;
         const detach_key: ?[]u8 = client.discoverDetachKey(self.alloc, self.io, self.transport) catch |err| blk: {
@@ -213,15 +191,6 @@ pub const Reconciler = struct {
             );
         }
     }
-
-    fn deinitKnown(self: *Reconciler) void {
-        var it = self.known.iterator();
-        while (it.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            self.alloc.free(entry.value_ptr.*);
-        }
-        self.known.deinit();
-    }
 };
 
 const testutil = recall.tmux_testutil;
@@ -290,15 +259,21 @@ test "reconcile preserves sessions across a server restart" {
     var rec = Reconciler.init(alloc, io, database, &testutil.transport);
     defer rec.deinit();
     try rec.reconcile();
-    var first = (try db.loadSession(alloc, database, "test", "config")) orelse return error.TestUnexpectedResult;
-    first.deinit(alloc);
 
     testutil.killServer(alloc, io);
     try testutil.start(alloc, io);
-
+    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "replacement" });
     try rec.reconcile();
-    var saved = (try db.loadSession(alloc, database, "test", "config")) orelse return error.TestUnexpectedResult;
-    saved.deinit(alloc);
+
+    const names = try db.listSessionNames(alloc, database, "test");
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "config", "replacement" }),
+        names,
+    );
 }
 
 test "reconcile removes the old DB row when a live session is renamed" {

@@ -479,8 +479,8 @@ test_session_rename() {
   eventually "renamed local-a session did not replace the old row" list_contains_and_omits 1 "[local-a] rename-after" "[local-a] rename-before"
 }
 
-test_rename_across_reconnect() {
-  say "rename across reconnect"
+test_archive_across_reconnect() {
+  say "archive across reconnect"
   stop_daemon_if_running
   kill_socket_tmux reconnect remove-dir
   write_hosts_reconnect
@@ -492,7 +492,7 @@ test_rename_across_reconnect() {
   eventually "reconnect host did not go offline" list_contains_all "<unreachable>"
 
   start_socket_tmux reconnect after-reconnect
-  eventually "renamed reconnect session did not replace old row" list_contains_and_omits 1 "after-reconnect" "before-reconnect"
+  eventually "lost session across reconnect" list_contains_all "after-reconnect" "before-reconnect"
 }
 
 test_daemon_restart_persistence() {
@@ -525,7 +525,7 @@ test_tmux_server_restart() {
   eventually "restart fixture was not persisted before tmux restart" list_contains_all "restart-before"
   kill_socket_tmux restart keep-dir
   start_socket_tmux restart restart-after
-  eventually "daemon did not reconnect after tmux server restart" list_contains_and_omits 1 "restart-after" "restart-before"
+  eventually "lost session after server restart" list_contains_all "restart-after" "restart-before"
 }
 
 test_invalid_reload_keeps_daemon_state() {
@@ -653,7 +653,7 @@ start_daemon
 test_initial_sync
 test_unreachable_reconnect_and_drop
 test_session_rename
-test_rename_across_reconnect
+test_archive_across_reconnect
 test_daemon_restart_persistence
 test_tmux_server_restart
 test_invalid_reload_keeps_daemon_state

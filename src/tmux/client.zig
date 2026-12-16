@@ -93,26 +93,12 @@ const TmuxData = struct {
         self.* = undefined;
     }
 
-    fn init(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !TmuxData {
-        const fmt_pane =
-            "#{session_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{?window_active,1,0}\t#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t#{?pane_active,1,0}\t#{pane_current_path}";
-        const fmt_client = "#{client_session}";
-
-        var cmd_pane = try transport.build(alloc, &.{ "list-panes", "-a", "-F", fmt_pane }, false);
-        defer cmd_pane.deinit(alloc);
-        var cmd_clients = try transport.build(alloc, &.{ "list-clients", "-F", fmt_client }, false);
-        defer cmd_clients.deinit(alloc);
-
-        const pane_out = try runQuery(alloc, io, cmd_pane.argv);
-        errdefer alloc.free(pane_out);
-        const clients_out = try runQueryOrEmpty(alloc, io, cmd_clients.argv);
-
-        return .{ .clients = clients_out, .pane = pane_out };
-    }
-
     fn initOrNull(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?TmuxData {
-        const fmt_pane =
-            "#{session_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{?window_active,1,0}\t#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t#{?pane_active,1,0}\t#{pane_current_path}";
+        // tmux reuses session IDs when a new server takes over the socket.
+        const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t" ++
+            "#{window_index}\t#{window_name}\t#{?window_active,1,0}\t" ++
+            "#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t" ++
+            "#{?pane_active,1,0}\t#{pane_current_path}";
         const fmt_client = "#{client_session}";
 
         var cmd_pane = try transport.build(alloc, &.{ "list-panes", "-a", "-F", fmt_pane }, false);
@@ -200,75 +186,27 @@ pub fn listClientSessions(alloc: std.mem.Allocator, io: std.Io, transport: *cons
     return parseClientSessions(alloc, raw);
 }
 
-pub const LiveSession = struct {
-    id: []u8,
-    name: []u8,
+pub const LiveSessions = std.StringHashMap([]u8);
 
-    pub fn deinit(self: *LiveSession, alloc: std.mem.Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.name);
-        self.* = undefined;
+pub fn freeLiveSessions(live: *LiveSessions) void {
+    var it = live.iterator();
+    while (it.next()) |entry| {
+        live.allocator.free(entry.key_ptr.*);
+        live.allocator.free(entry.value_ptr.*);
     }
-};
-
-fn parseLiveSessions(alloc: std.mem.Allocator, raw: []const u8) ![]LiveSession {
-    var out: std.ArrayList(LiveSession) = .empty;
-    errdefer {
-        for (out.items) |*item| item.deinit(alloc);
-        out.deinit(alloc);
-    }
-
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trimEnd(u8, line_raw, "\r");
-        if (line.len == 0) continue;
-
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        const id = fields.next() orelse return error.BadTmuxOutput;
-        const name = fields.next() orelse return error.BadTmuxOutput;
-        if (fields.next() != null) return error.BadTmuxOutput;
-        if (id.len == 0 or name.len == 0 or std.mem.eql(u8, name, monitor_session_name)) continue;
-
-        var item = try makeLiveSession(alloc, id, name);
-        errdefer item.deinit(alloc);
-        try out.append(alloc, item);
-    }
-
-    return try out.toOwnedSlice(alloc);
-}
-
-fn makeLiveSession(alloc: std.mem.Allocator, id: []const u8, name: []const u8) !LiveSession {
-    const owned_id = try alloc.dupe(u8, id);
-    errdefer alloc.free(owned_id);
-    const owned_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(owned_name);
-    return .{ .id = owned_id, .name = owned_name };
+    live.deinit();
 }
 
 pub const TmuxSnapshot = struct {
-    live: []LiveSession,
+    live: LiveSessions,
     state: model.TmuxState,
 
     pub fn deinit(self: *TmuxSnapshot, alloc: std.mem.Allocator) void {
-        for (self.live) |*session| session.deinit(alloc);
-        alloc.free(self.live);
+        freeLiveSessions(&self.live);
         self.state.deinit(alloc);
         self.* = undefined;
     }
 };
-
-/// Live session ids and names, or null when no server is reachable. An empty
-/// slice means the server is up but has no user sessions. Caller owns the
-/// result.
-pub fn liveSessions(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?[]LiveSession {
-    var cmd = try transport.build(alloc, &.{ "list-sessions", "-F", "#{session_id}\t#{session_name}" }, false);
-    defer cmd.deinit(alloc);
-
-    var res = try proc.capture(alloc, io, cmd.argv);
-    defer res.deinit(alloc);
-    if (res.exit_code != 0) return null;
-    return try parseLiveSessions(alloc, res.stdout);
-}
 
 pub const DetachSequence = struct {
     prefix_key: []u8,
@@ -459,33 +397,13 @@ fn getOrCreateWindow(
     return session.windows.getPtr(window_index).?;
 }
 
-fn appendLiveSessionOnce(
-    alloc: std.mem.Allocator,
-    live: *std.ArrayList(LiveSession),
-    seen: *std.StringHashMap(void),
-    id: []const u8,
-    name: []const u8,
-) !void {
-    if (seen.contains(id)) return;
-    try seen.put(id, {});
-
-    var item = try makeLiveSession(alloc, id, name);
-    errdefer item.deinit(alloc);
-    try live.append(alloc, item);
-}
-
 fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSnapshot {
     var state = model.TmuxState.init(alloc);
     errdefer state.deinit(alloc);
     state.active_session_name = try activeSessionFromClients(alloc, data.clients);
 
-    var live: std.ArrayList(LiveSession) = .empty;
-    errdefer {
-        for (live.items) |*session| session.deinit(alloc);
-        live.deinit(alloc);
-    }
-    var seen_live = std.StringHashMap(void).init(alloc);
-    defer seen_live.deinit();
+    var live = LiveSessions.init(alloc);
+    errdefer freeLiveSessions(&live);
 
     var pane_lines = std.mem.splitScalar(u8, data.pane, '\n');
     while (pane_lines.next()) |line_raw| {
@@ -507,7 +425,13 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         const pane_path = it.next() orelse return error.BadTmuxOutput;
         if (it.next() != null) return error.BadTmuxOutput;
 
-        try appendLiveSessionOnce(alloc, &live, &seen_live, session_id, session_name);
+        if (!live.contains(session_id)) {
+            const id = try alloc.dupe(u8, session_id);
+            errdefer alloc.free(id);
+            const name = try alloc.dupe(u8, session_name);
+            errdefer alloc.free(name);
+            try live.put(id, name);
+        }
 
         const session = try getOrCreateSession(alloc, &state, session_name);
         if (window_active) session.active_window_index = window_index;
@@ -520,18 +444,15 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         if (pane_active) window.active_pane_index = pane_index;
     }
 
-    const live_sessions = try live.toOwnedSlice(alloc);
-    return .{ .live = live_sessions, .state = state };
+    return .{
+        .live = live,
+        .state = state,
+    };
 }
 
 pub fn getSessions(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !model.TmuxState {
-    var data = try TmuxData.init(alloc, io, transport);
-    defer data.deinit(alloc);
-    var snapshot = try tmuxSnapshotFromData(alloc, &data);
-    errdefer snapshot.deinit(alloc);
-
-    for (snapshot.live) |*session| session.deinit(alloc);
-    alloc.free(snapshot.live);
+    var snapshot = try getSessionSnapshot(alloc, io, transport) orelse return error.TmuxUnavailable;
+    freeLiveSessions(&snapshot.live);
     return snapshot.state;
 }
 
@@ -596,44 +517,6 @@ pub fn spawnAttach(
     var cmd = try transport.build(alloc, &.{ "attach-session", "-t", target }, true);
     defer cmd.deinit(alloc);
     return std.process.spawn(io, .{ .argv = cmd.argv });
-}
-
-/// Live session names, or null when no server is reachable (an empty slice
-/// means the server is up but has no sessions). Caller owns the result.
-pub fn liveSessionNames(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?[][]u8 {
-    const sessions = (try liveSessions(alloc, io, transport)) orelse return null;
-    defer {
-        for (sessions) |*session| session.deinit(alloc);
-        alloc.free(sessions);
-    }
-
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |n| alloc.free(n);
-        names.deinit(alloc);
-    }
-    for (sessions) |session| {
-        try names.append(alloc, try alloc.dupe(u8, session.name));
-    }
-    return try names.toOwnedSlice(alloc);
-}
-
-/// The running server's PID as a string, or null when no server is reachable. A
-/// server-identity token: tmux assigns a fresh PID on every (re)start, so a
-/// change means a restart rather than individual sessions being killed. The
-/// reconciler uses it to avoid deleting saved sessions across a restart. Caller
-/// owns the result.
-pub fn serverPid(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?[]u8 {
-    var cmd = try transport.build(alloc, &.{ "display-message", "-p", "#{pid}" }, false);
-    defer cmd.deinit(alloc);
-
-    var res = try proc.capture(alloc, io, cmd.argv);
-    defer res.deinit(alloc);
-    if (res.exit_code != 0) return null;
-
-    const trimmed = std.mem.trimEnd(u8, res.stdout, "\r\n");
-    if (trimmed.len == 0) return null;
-    return try alloc.dupe(u8, trimmed);
 }
 
 /// Best-effort `kill-session`; swallows all errors. Used to clean up a session
@@ -768,8 +651,9 @@ test "getSessionSnapshot deduplicates live sessions from pane output" {
     var snapshot = (try getSessionSnapshot(alloc, io, &testutil.transport)) orelse return error.TestUnexpectedResult;
     defer snapshot.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 1), snapshot.live.len);
-    try std.testing.expectEqualStrings("main", snapshot.live[0].name);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.live.count());
+    var names = snapshot.live.valueIterator();
+    try std.testing.expectEqualStrings("main", names.next().?.*);
     const session = snapshot.state.sessions.getPtr("main") orelse return error.TestUnexpectedResult;
     const window = session.windows.getPtr(0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), window.panes.count());
@@ -897,10 +781,6 @@ test "restoreSession recreates a killed session" {
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
 }
 
-// (shell-quoting is now `transport.shellQuote`, covered by transport.zig tests.)
-
-// Regression: restoring with no tmux server running must create exactly the
-// named session — never a stray default session like "0".
 test "restoreSession with no server creates only the named session" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -912,21 +792,12 @@ test "restoreSession with no server creates only the named session" {
     defer snapshot.deinit(alloc);
 
     testutil.killServer(alloc, io); // tear the whole server down to simulate "no server"
-    try std.testing.expect((try liveSessionNames(alloc, io, &testutil.transport)) == null); // truly gone
+    try std.testing.expect((try getSessionSnapshot(alloc, io, &testutil.transport)) == null);
 
     try restoreSession(alloc, io, &testutil.transport, "src", snapshot.sessions.getPtr("src").?);
 
-    const names = (try liveSessionNames(alloc, io, &testutil.transport)) orelse return error.TestUnexpectedResult;
-    defer {
-        for (names) |n| alloc.free(n);
-        alloc.free(names);
-    }
-    try std.testing.expectEqual(@as(usize, 1), names.len);
-    try std.testing.expectEqualStrings("src", names[0]);
+    var restored = try getSessions(alloc, io, &testutil.transport);
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), restored.sessions.count());
+    try std.testing.expect(restored.sessions.contains("src"));
 }
-
-// The partial-restore cleanup path (`errdefer killSessionQuiet` in
-// restoreSession) is intentionally not integration-tested: forcing a tmux
-// command to fail while a server is live makes Zig's `--listen=-` runner print a
-// spurious "failed command" line (the build still passes). It runs in production
-// via `recall select`.
