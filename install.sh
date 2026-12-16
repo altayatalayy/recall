@@ -1,110 +1,99 @@
 #!/usr/bin/env bash
 
-export PATH="$PATH:/usr/sbin:/sbin"
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
 
-repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-bin_dir="${HOME}/.local/bin"
-unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-env_dir="${HOME}/.config/recall"
-uuid="recall-focus@recall.local"
-ext_dir="${HOME}/.local/share/gnome-shell/extensions/${uuid}"
+profile="${XDG_STATE_HOME:-$HOME/.local/state}/recall/profile"
+bin="$HOME/.local/bin"
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+extension="gnome-shell/extensions/recall-focus@recall.local"
+extension_dir="${XDG_DATA_HOME:-$HOME/.local/share}/$extension"
+hotkey="$bin/recall-hotkey"
 
-for cmd in zig systemctl install sed id sudo setcap gdbus; do
-    command -v "$cmd" >/dev/null 2>&1 || {
-        echo "error: required command '$cmd' not found" >&2
-        exit 1
-    }
+manage_link() {
+    local source="$1" target="$2"
+
+    if [[ $RECALL_ACTION == install ]]; then
+        ln --symbolic --force --no-target-directory "$source" "$target" ||
+            fail "Cannot link $target"
+    elif [[ -L $target && $(readlink "$target") == "$source" ]]; then
+        unlink "$target" || fail "Cannot remove $target"
+    fi
+}
+
+command -v systemctl >/dev/null || fail "systemctl is required"
+
+case ${RECALL_ACTION:-} in
+install)
+    for tool in nix-env sudo setcap; do
+        command -v "$tool" >/dev/null || fail "$tool is required"
+    done
+
+    [[ -n ${RECALL_PACKAGE:-} ]] || fail "Missing Recall package"
+    for program in recall recall-daemon recall-hotkey; do
+        [[ -x $RECALL_PACKAGE/bin/$program ]] || fail "Missing executable: $program"
+    done
+
+    systemctl --user show-environment >/dev/null || fail "No systemd user session"
+
+    mkdir --parents "${profile%/*}" "$units" "$bin" "$extension_dir" ||
+        fail "Cannot create Recall directories"
+
+    # File capabilities must be applied to a private copy outside the Nix store.
+    staged=$(mktemp "$bin/.recall-hotkey.XXXXXXXX") || fail "Cannot stage the hotkey"
+    trap 'rm --force "$staged"' EXIT
+    install --mode=0700 "$RECALL_PACKAGE/bin/recall-hotkey" "$staged" ||
+        fail "Cannot install $hotkey"
+    sudo "$(command -v setcap)" cap_sys_ptrace+ep "$staged" ||
+        fail "Cannot grant the hotkey access to the focused terminal"
+
+    nix-env --profile "$profile" --set "$RECALL_PACKAGE" || fail "Cannot set Recall profile"
+    mv --force --no-target-directory "$staged" "$hotkey" || fail "Cannot replace $hotkey"
+    trap - EXIT
+    ;;
+uninstall)
+    [[ -L $profile ]] || exit 0
+
+    systemctl --user stop recall-tickets.timer recall-tickets.service recall-daemon.service ||
+        fail "Cannot stop Recall units"
+    systemctl --user disable recall-tickets.timer recall-daemon.service ||
+        fail "Cannot disable Recall units"
+    ;;
+*)
+    fail "Run nix run .#install or nix run .#uninstall"
+    ;;
+esac
+
+for program in recall recall-daemon; do
+    manage_link "$profile/bin/$program" "$bin/$program"
 done
 
-echo "Building (ReleaseFast)" >&2
-zig build -Doptimize=ReleaseFast || {
-    echo "error: zig build failed" >&2
-    exit 1
-}
+for unit in recall-daemon.service recall-tickets.service recall-tickets.timer; do
+    manage_link "$profile/lib/systemd/user/$unit" "$units/$unit"
+done
 
-echo "Installing binaries to ${bin_dir}" >&2
-mkdir -p "$bin_dir" || {
-    echo "error: could not create ${bin_dir}" >&2
-    exit 1
-}
-install -m 0755 "${repo_dir}/zig-out/bin/recall" "${bin_dir}/recall" || {
-    echo "error: could not install binary" >&2
-    exit 1
-}
-install -m 0755 "${repo_dir}/zig-out/bin/recall-daemon" "${bin_dir}/recall-daemon" || {
-    echo "error: could not install recall-daemon" >&2
-    exit 1
-}
+for file in extension.js metadata.json; do
+    manage_link "$profile/share/$extension/$file" "$extension_dir/$file"
+done
 
-echo "Installing hotkey helper to ${bin_dir}/recall-hotkey" >&2
-install -m 0755 "${repo_dir}/zig-out/bin/recall-hotkey" "${bin_dir}/recall-hotkey" || {
-    echo "error: could not install recall-hotkey" >&2
-    exit 1
-}
+systemctl --user daemon-reload || fail "Cannot reload systemd user units"
 
-# recall-hotkey acquires the focused terminal's pty master via pidfd_getfd, which
-# needs CAP_SYS_PTRACE under ptrace_scope=1. Grant it narrowly (not cap_sys_admin).
-sudo setcap cap_sys_ptrace+ep "${bin_dir}/recall-hotkey" || {
-    echo "warning: 'sudo setcap cap_sys_ptrace+ep ${bin_dir}/recall-hotkey' failed;" >&2
-    echo "         run it manually or the hotkey cannot read the focused terminal." >&2
-}
+if [[ $RECALL_ACTION == install ]]; then
+    # systemd resolves profile links to the current store path when enabling units.
+    systemctl --user enable --force recall-daemon.service recall-tickets.timer ||
+        fail "Cannot enable Recall units"
+    systemctl --user restart recall-daemon.service recall-tickets.timer ||
+        fail "Cannot start Recall units"
+else
+    if cmp --silent "$profile/bin/recall-hotkey" "$hotkey"; then
+        unlink "$hotkey" || fail "Cannot remove $hotkey"
+    fi
 
-echo "Installing environment file to ${env_dir}/recall-daemon.env" >&2
-mkdir -p "$env_dir" || {
-    echo "error: could not create ${env_dir}" >&2
-    exit 1
-}
-sed -e "s|@HOME@|${HOME}|g" -e "s|@UID@|$(id -u)|g" "${repo_dir}/systemd/recall-daemon.env.in" >"${env_dir}/recall-daemon.env" || {
-    echo "error: could not write recall-daemon.env" >&2
-    exit 1
-}
-chmod 0644 "${env_dir}/recall-daemon.env" || {
-    echo "error: could not chmod recall-daemon.env" >&2
-    exit 1
-}
+    if [[ -d $extension_dir ]]; then
+        rmdir --ignore-fail-on-non-empty "$extension_dir" || fail "Cannot remove $extension_dir"
+    fi
 
-echo "Installing systemd --user units to ${unit_dir}" >&2
-mkdir -p "$unit_dir" || {
-    echo "error: could not create ${unit_dir}" >&2
-    exit 1
-}
-install -m 0644 \
-    "${repo_dir}/systemd/recall-daemon.service" \
-    "${repo_dir}/systemd/recall-tickets.service" \
-    "${repo_dir}/systemd/recall-tickets.timer" \
-    "$unit_dir/" || {
-    echo "error: could not install systemd units" >&2
-    exit 1
-}
-
-echo "Reloading and enabling systemd --user units" >&2
-systemctl --user daemon-reload || {
-    echo "error: systemctl daemon-reload failed" >&2
-    exit 1
-}
-systemctl --user enable --now recall-daemon.service || {
-    echo "error: could not enable recall-daemon.service" >&2
-    exit 1
-}
-systemctl --user enable --now recall-tickets.timer || {
-    echo "error: could not enable recall-tickets.timer" >&2
-    exit 1
-}
-
-echo "Restarting recall-daemon.service" >&2
-systemctl --user restart recall-daemon.service || {
-    echo "error: could not restart recall-daemon.service" >&2
-    exit 1
-}
-
-echo "Installing GNOME extension to ${ext_dir}" >&2
-mkdir -p "$ext_dir" || {
-    echo "error: mkdir failed" >&2
-    exit 1
-}
-cp "${repo_dir}/gnome-extension/${uuid}/metadata.json" \
-    "${repo_dir}/gnome-extension/${uuid}/extension.js" "$ext_dir/" || {
-    echo "error: cp failed" >&2
-    exit 1
-}
-echo "to load the extension log out and log in" >&2
+    rm --force "$profile" "$profile"-[0-9]*-link || fail "Cannot remove Recall profile"
+fi

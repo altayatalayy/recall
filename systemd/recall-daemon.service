@@ -1,9 +1,8 @@
 [Unit]
-Description=recall — sync tmux sessions into the recall database
+Description=Recall tmux session synchronization
 
 [Service]
-EnvironmentFile=-%h/.config/recall/recall-daemon.env
-ExecStart=%h/.local/bin/recall-daemon
+ExecStart=@out@/bin/recall-daemon
 Restart=on-failure
 RestartSec=5
 

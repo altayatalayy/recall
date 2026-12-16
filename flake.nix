@@ -8,69 +8,44 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       zig = pkgs.zig_0_17;
+
       runtimeTools = with pkgs; [
         tmux
         openssh
-        glib
+        sshpass
+        docker-client
       ];
 
-      src = pkgs.lib.fileset.toSource {
-        root = ./.;
-        fileset = pkgs.lib.fileset.unions [
-          ./build.zig
-          ./build.zig.zon
-          ./src
-        ];
-      };
+      recall = import ./nix/package.nix { inherit pkgs zig runtimeTools; };
 
-      deps =
-        pkgs.runCommand "recall-deps"
-          {
-            nativeBuildInputs = [
-              zig
-              pkgs.gitMinimal
-            ];
-            outputHashMode = "recursive";
-            outputHash = "sha256-MPY7G5NdzvkeZict5edS81a7Zy7FpAyrFgZCjdN1afw=";
+      lifecycle =
+        action:
+        pkgs.writeShellApplication {
+          name = "recall-${action}";
+          bashOptions = [ ];
+          runtimeInputs = [
+            pkgs.coreutils
+            (if action == "install" then pkgs.libcap else pkgs.diffutils)
+          ];
+
+          runtimeEnv = {
+            RECALL_ACTION = action;
           }
-          ''
-            cp ${src}/build.zig* .
-            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
-            zig build --fetch
-            mv zig-pkg "$out"
-          '';
+          // pkgs.lib.optionalAttrs (action == "install") {
+            RECALL_PACKAGE = recall;
+          };
+          text = builtins.readFile ./install.sh;
+        };
 
-      recall = pkgs.stdenv.mkDerivation {
-        pname = "recall";
-        version = "0.1.0";
-        inherit src;
-
-        nativeBuildInputs = [
-          zig.hook
-          pkgs.tmux
-          pkgs.makeWrapper
-        ];
-        doCheck = true;
-        preCheck = ''
-          export LC_ALL=C.UTF-8
-        '';
-
-        postConfigure = ''
-          ln -s ${deps} zig-pkg
-        '';
-
-        postInstall = ''
-          for program in "$out"/bin/*; do
-            wrapProgram "$program" --suffix PATH : ${pkgs.lib.makeBinPath runtimeTools}
-          done
-        '';
-
-        meta.mainProgram = "recall";
+      packages = {
+        default = recall;
+        install = lifecycle "install";
+        uninstall = lifecycle "uninstall";
       };
     in
     {
-      packages.${system}.default = recall;
-      checks.${system}.recall = recall;
+      packages.${system} = packages;
+      checks.${system} = packages;
 
       devShells.${system}.default = pkgs.mkShell {
         shellHook = ''
@@ -86,8 +61,10 @@
             zig
             zls_0_17
             sqlite
-            docker-client
+            glib
+
             docker-buildx
+
             bash-language-server
             shellcheck
             shfmt

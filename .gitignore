@@ -6,9 +6,6 @@ zig-pkg/
 # Local Claude Code settings
 .claude/settings.local.json
 
-# Generated daemon env (install.sh writes it to ~/.config/recall)
-recall-daemon.env
-
 # Nix build outputs
 /result
 /result-*

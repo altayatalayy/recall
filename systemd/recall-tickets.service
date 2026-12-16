@@ -1,9 +1,7 @@
-# User service (oneshot): refresh stale open Azure tickets. Driven by the timer.
 [Unit]
-Description=recall — refresh stale Azure DevOps tickets
+Description=Recall Azure DevOps ticket refresh
+ConditionPathExists=%E/recall/ado.json
 
 [Service]
 Type=oneshot
-# Keep the command from ~/.config/recall/ado.json on PATH if it is not absolute.
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/recall tickets
+ExecStart=@out@/bin/recall tickets

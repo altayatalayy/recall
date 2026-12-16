@@ -1,67 +1,28 @@
 # recall
 
-A tmux session manager that saves your live sessions to a database and restores
-them later, with optional Azure DevOps ticket annotations.
+Recall saves tmux sessions in SQLite and restores their windows, panes, working
+directories and layouts. Use the fuzzy picker to attach to a live session or
+restore an archived one.
 
-## Features
+## Build and install
 
-- Background daemon syncs live tmux sessions (windows, panes, cwd, layout) into
-  a SQLite database via tmux control mode.
-- Jump to any session with a built-in fuzzy picker; live sessions attach,
-  archived ones are rebuilt first.
-- One terminal keybinding opens the picker from anywhere — at a shell it
-  attaches, and from a recall-managed attach (even over SSH) it detaches and
-  reopens the picker with the current session as the `Esc` fallback.
-- Annotates sessions named after Azure DevOps ticket IDs with title and state.
-
-## Build with Nix
-
-On x86-64 Linux, run these commands from the repository root.
+On x86-64 Linux with Nix flakes, a systemd user session and `sudo`, run this
+from the repository root to install or update Recall.
 
 ```sh
-nix build
-./result/bin/recall --help
-nix flake check
+nix run .#install
 ```
 
-The package builds and tests all three binaries. It leaves the existing installation,
-user services and GNOME extension alone.
+This replaces the Recall commands in `~/.local/bin` and starts the daemon and
+ticket timer. The installer uses `sudo` to grant `CAP_SYS_PTRACE` to the hotkey
+helper. Enable **Recall Focus** in GNOME Extensions after logging back in.
 
-## Manual install
-
-The manual installer replaces the active installation. SQLite comes bundled with `zig-sqlite`.
-It requires Zig 0.17.1, `tmux`, `gdbus`, `sudo`, `setcap` and a systemd user session.
-
-```sh
-bash install.sh
-```
-
-This builds `recall`, `recall-daemon`, and `recall-hotkey`, installs them to
-`~/.local/bin`, writes the daemon environment file to `~/.config/recall/`, and
-enables the systemd `--user` units. Ensure `~/.local/bin` is on your `PATH`.
-
-## Usage
-
-```
-recall list [--no-color]      list live and saved sessions
-recall select [name]          jump to a session (no name → fuzzy picker)
-recall tickets                refresh stale open Azure tickets
-recall --help                 show help (recall <command> --help for details)
-```
-
-The picker searches host aliases and session names fuzzily (fzf-style). Move with the
-arrow keys or `Ctrl-J`/`Ctrl-K` (also `Ctrl-N`/`Ctrl-P`), `Enter` attaches,
-`Esc`/`Ctrl-C` cancels.
-
-Logs: `journalctl --user -u recall-daemon -f`
+Run `nix run .#uninstall` to remove Recall and keep your configuration and database.
 
 ## Hosts
 
-`~/.config/recall/hosts.json` is the complete host set. `id` is the stable,
-unique host key used in the database and should not be renamed once sessions
-have been synced. `alias` is optional, renameable, and shown in `recall list`
-and the picker; when omitted it defaults to `id`. Detach keys are discovered
-from each live tmux session at runtime; they are not configured in `hosts.json`.
+Define hosts in `~/.config/recall/hosts.json`. Keep each `id` stable so Recall
+can find saved sessions. Change `alias` to rename a host in the picker.
 
 ```json
 [
@@ -85,21 +46,16 @@ from each live tmux session at runtime; they are not configured in `hosts.json`.
 ]
 ```
 
-`server_opts` is optional for every host kind and holds flags passed straight to
-the remote `tmux` server invocation — most commonly `["-L", "<socket>"]` to pin
-recall to a dedicated tmux socket so it never collides with your interactive
-sessions. `ssh_opts` is optional and applies only to `ssh` hosts. Use `layers`
-for stacked transports, ordered from local to remote; for example `ssh` then
-`docker` means Docker over SSH, while `docker` then `ssh` means SSH from inside
-the container.
-
-The daemon brings up its hidden `recall-monitor` session on each host itself
-(over ssh/docker), starting the tmux server if needed — so a remote host needs no
-recall service of its own.
+Use `ssh_opts` for SSH flags and `server_opts` for tmux flags such as a dedicated
+socket. List `layers` from local to remote. The last example runs Docker over SSH.
+Remote hosts need tmux, but only the local machine runs the Recall daemon.
 
 ## Azure DevOps
 
-Ticket annotations are enabled by `~/.config/recall/ado.json`:
+To show ticket titles and states for sessions named after ticket IDs, create
+`~/.config/recall/ado.json`. The timer skips refreshes until this file exists.
+The `pat_command` must print your token to stdout. Use an absolute executable
+path if the command is outside your systemd user session’s `PATH`.
 
 ```json
 {
@@ -109,20 +65,13 @@ Ticket annotations are enabled by `~/.config/recall/ado.json`:
 }
 ```
 
-`pat_command` is executed directly as argv and must print the personal access
-token to stdout. When this file is absent, recall skips Azure ticket annotation.
-
 ## One-key switcher
 
-Bind a key to **run** (spawn) the `recall-hotkey` program. It runs detached on
-the local host and acts on the terminal you are looking at:
+Bind a terminal shortcut to `recall-hotkey`. It opens the picker from a shell or
+detaches a Recall session first, including over SSH. Press `Esc` to return to
+that session.
 
-- inside a recall-managed attach (even over SSH) it detaches the session, waits,
-  and reopens the picker with the current session as fallback;
-- at a local shell it opens the picker directly.
-
-Any terminal emulator that can launch a command on a keypress works; only the
-binding syntax is terminal-specific. For Alacritty:
+For Alacritty, replace `/home/you` with your home directory.
 
 ```toml
 [[keyboard.bindings]]
@@ -130,18 +79,3 @@ key = "R"
 mods = "Control|Shift"
 command = { program = "/home/you/.local/bin/recall-hotkey" }
 ```
-
-## Development
-
-Run `nix develop` for Zig 0.17.1, ZLS, SQLite and the test tools. The Docker tests
-require a running Docker Engine. Zig fetches the pinned libraries from
-`build.zig.zon` on the first build.
-
-```sh
-zig build test      # source unit/integration tests
-zig build test-e2e  # Docker black-box tests
-zig build perf      # measure time, allocations and SQL statements
-```
-
-For comparison runs, prefer `zig build perf -Doptimize=ReleaseFast`. Track
-allocation count/bytes, SQLite statements and wall time.

@@ -1,8 +1,5 @@
-# Runs recall-tickets.service every 15 minutes.
-# Install: place in ~/.config/systemd/user/, then:
-#   systemctl --user enable --now recall-tickets.timer
 [Unit]
-Description=recall — periodic Azure ticket refresh
+Description=Refresh Recall tickets every 15 minutes
 
 [Timer]
 OnBootSec=2min
