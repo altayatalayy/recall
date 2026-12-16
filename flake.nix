@@ -30,6 +30,7 @@
 
           runtimeEnv = {
             RECALL_ACTION = action;
+            RECALL_SETTINGS = ./extension-settings.js;
           }
           // pkgs.lib.optionalAttrs (action == "install") {
             RECALL_PACKAGE = recall;

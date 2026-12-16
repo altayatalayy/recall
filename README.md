@@ -15,7 +15,9 @@ nix run .#install
 
 This replaces the Recall commands in `~/.local/bin` and starts the daemon and
 ticket timer. The installer uses `sudo` to grant `CAP_SYS_PTRACE` to the hotkey
-helper. Enable **Recall Focus** in GNOME Extensions after logging back in.
+helper. On GNOME, the installer uses `gjs` to enable **Recall Focus**. Sign out and
+back in to load the extension. If `gjs` is missing, enable Recall Focus
+manually in GNOME Extensions.
 
 Run `nix run .#uninstall` to remove Recall and keep your configuration and database.
 

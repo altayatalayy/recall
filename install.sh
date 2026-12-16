@@ -74,6 +74,12 @@ for unit in recall-daemon.service recall-tickets.service recall-tickets.timer; d
     manage_link "$profile/lib/systemd/user/$unit" "$units/$unit"
 done
 
+if command -v gjs >/dev/null; then
+    gjs --module "$RECALL_SETTINGS" "$RECALL_ACTION" || fail "Cannot configure Recall Focus"
+elif [[ $RECALL_ACTION == install ]]; then
+    echo "warning: Install gjs or enable Recall Focus manually after signing in." >&2
+fi
+
 for file in extension.js metadata.json; do
     manage_link "$profile/share/$extension/$file" "$extension_dir/$file"
 done
