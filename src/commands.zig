@@ -6,7 +6,6 @@ pub const ParseError = arg_cli.ParseError || error{ EmptyName, BadFallback };
 pub const Command = union(enum) {
     list: List,
     select: Select,
-    daemon: void,
     tickets: void,
     version: void,
 
@@ -15,7 +14,6 @@ pub const Command = union(enum) {
     pub const descriptions = .{
         .list = "list live and saved sessions",
         .select = "jump to a session (no name -> picker)",
-        .daemon = "deprecated; use recall-daemon",
         .tickets = "refresh stale open Azure tickets",
         .version = "print the version",
     };
@@ -23,9 +21,6 @@ pub const Command = union(enum) {
 
 /// The top-level `--help` screen, generated from `Command` at comptime.
 pub const usage = arg_cli.help(Command, "recall");
-
-/// True when argv (the slice after the program name) asks for help.
-pub const wantsHelp = arg_cli.helpRequested;
 
 /// The help screen for `recall --help` / `recall <command> --help`, or null
 /// when no help flag is present.

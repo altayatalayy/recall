@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
     const command = commands.parse(args[1..], &offending) catch |err| {
         log.err("invalid command line: {} at '{s}'", .{ err, offending orelse "" });
         try out.writeAll(commands.usage);
-        return;
+        return err;
     };
 
     switch (command) {
@@ -92,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
 
             const term_id = readTerminalId(alloc) catch {
                 log.err("select: must run in a terminal", .{});
-                return;
+                return error.TerminalRequired;
             };
             defer alloc.free(term_id);
 
@@ -134,20 +134,15 @@ pub fn main(init: std.process.Init) !void {
             try jumpTo(alloc, io, db, target_host, target, inside_tmux, term_id);
         },
 
-        .daemon => {
-            log.err("recall daemon is deprecated; use recall-daemon", .{});
-            return error.DeprecatedCommand;
-        },
-
         .tickets => {
             var ado_cfg = ado.config.load(alloc, io, ado_cfg_path) catch |err| {
                 log.err("tickets: invalid ADO config {s}: {}", .{ ado_cfg_path, err });
-                return;
+                return err;
             };
             defer if (ado_cfg) |*ac| ac.deinit(alloc);
             const cfg = ado_cfg orelse {
                 log.err("tickets: missing ADO config: {s}", .{ado_cfg_path});
-                return;
+                return error.MissingTicketConfig;
             };
 
             const now = std.Io.Timestamp.now(io, .real).toSeconds();
@@ -251,6 +246,7 @@ fn jumpTo(
 
     if (std.mem.eql(u8, name, tmux.client.monitor_session_name)) {
         log.err("select: no such session: {s}", .{name});
+        return error.SessionNotFound;
     } else if (try tmux.client.hasSession(alloc, io, host, name)) {
         log.info("select: '{s}' on {s} is live, attaching", .{ name, host.alias });
         try managedAttach(alloc, io, db, host, name, here, term_id);
@@ -262,6 +258,7 @@ fn jumpTo(
         try managedAttach(alloc, io, db, host, name, here, term_id);
     } else {
         log.err("select: no such session: {s}", .{name});
+        return error.SessionNotFound;
     }
 }
 
@@ -287,7 +284,11 @@ fn managedAttach(
         log.warn("select: could not write attach state: {}", .{err});
     };
     defer active.remove(db, term_id) catch |err| log.warn("select: could not remove attach state: {}", .{err});
-    _ = try child.wait(io);
+    const result = try child.wait(io);
+    if (result != .exited or result.exited != 0) {
+        log.err("attach to {s} failed ({any})", .{ name, result });
+        return error.AttachFailed;
+    }
 }
 
 test {

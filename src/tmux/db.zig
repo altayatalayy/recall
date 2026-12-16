@@ -72,18 +72,6 @@ pub fn ensureSchema(db: *sqlite.Db) !void {
         \\);
     ;
     try db.execMulti(schema, .{});
-    try dropObsoleteAttachDetachColumn(db);
-}
-
-fn dropObsoleteAttachDetachColumn(db: *sqlite.Db) !void {
-    const obsolete = try db.one(bool,
-        \\SELECT EXISTS(SELECT 1 FROM pragma_table_info('attach_state')
-        \\              WHERE name = 'detach_char_sequence')
-    , .{}, .{}) orelse return error.BadDbData;
-
-    if (obsolete) {
-        try db.exec("ALTER TABLE attach_state DROP COLUMN detach_char_sequence", .{}, .{});
-    }
 }
 
 pub const RuntimeDetachSequence = struct {
@@ -422,6 +410,16 @@ test "deleteHost removes all host-scoped tmux rows and cascades children" {
     try setHostOnline(db, "gone", true, 100);
 
     try deleteHost(db, "gone");
+
+    inline for (.{ "windows", "panes" }) |table| {
+        const count = try db.one(
+            usize,
+            "SELECT count(*) FROM " ++ table ++ " WHERE host = ?",
+            .{},
+            .{"gone"},
+        );
+        try std.testing.expectEqual(@as(?usize, 0), count);
+    }
 
     try std.testing.expect((try loadSession(alloc, db, "gone", "work")) == null);
     try std.testing.expect((try getActiveSession(alloc, db, "gone")) == null);

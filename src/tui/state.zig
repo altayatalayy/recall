@@ -39,8 +39,9 @@ pub const State = struct {
     }
 
     pub fn refilter(self: *State) !void {
+        const shown = try filter.filter(self.alloc, self.cands, self.query.text());
         self.alloc.free(self.shown);
-        self.shown = try filter.filter(self.alloc, self.cands, self.query.text());
+        self.shown = shown;
         self.nav.reset(self.shown.len);
     }
 
@@ -121,4 +122,14 @@ test "column widths are measured from the candidates" {
     try std.testing.expectEqual("a-very-long-host".len, st.host_width);
     try std.testing.expectEqual(candidates.placeholder_name.len, st.session_width);
     try std.testing.expectEqual("TASK".len, st.task_width);
+}
+
+test "failed refilter preserves the previous selection" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const cands = [_]candidates.Candidate{staticCand("local", "alpha")};
+    var state = try State.init(failing.allocator(), &cands, .{ .cols = 80, .rows = 24 });
+    defer state.deinit();
+
+    try std.testing.expectError(error.OutOfMemory, state.refilter());
+    try std.testing.expectEqualStrings("alpha", state.selected().?.name.?);
 }
