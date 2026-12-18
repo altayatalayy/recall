@@ -1,60 +1,43 @@
-//! Process liveness for pids we did not spawn (so `waitpid` is unavailable).
-//! Uses `pidfd_open` (Linux >= 5.3): a pidfd resolves while the process exists
-//! and becomes readable when it exits, which is exactly what `recall-hotkey`
-//! needs to wait on a foreign attach process without busy-looping.
+//! Keep one pidfd through detach so PID reuse cannot redirect the wait.
 const std = @import("std");
 const linux = std.os.linux;
 
-/// Open a pidfd for `pid`, or null if the process does not exist (or pidfd is
-/// unsupported). Caller closes the returned fd.
-fn pidfd(pid: i64) ?i32 {
-    if (pid <= 0) return null;
-    const rc = linux.pidfd_open(@intCast(pid), 0);
-    const sret: isize = @bitCast(rc);
-    if (sret < 0) return null; // ESRCH / unsupported → treat as gone
-    return @intCast(sret);
+/// Caller closes the descriptor. Only a missing process indicates stale state.
+pub fn open(pid: i64) !?i32 {
+    if (pid <= 0 or pid > std.math.maxInt(linux.pid_t)) return error.InvalidPid;
+    const result = linux.pidfd_open(@intCast(pid), 0);
+    return switch (linux.errno(result)) {
+        .SUCCESS => @intCast(result),
+        .SRCH => null,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOSYS => error.PidfdUnsupported,
+        .PERM, .ACCES => error.AccessDenied,
+        .NOMEM => error.SystemResources,
+        else => |err| std.posix.unexpectedErrno(err),
+    };
 }
 
-pub fn alive(pid: i64) bool {
-    const fd = pidfd(pid) orelse return false;
-    _ = linux.close(fd);
-    return true;
+pub fn waitExit(fd: i32) !void {
+    var fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try std.posix.poll(&fds, -1);
+    if (fds[0].revents & std.posix.POLL.IN == 0) return error.ProcessWaitFailed;
 }
 
-/// Block until `pid` exits. Returns immediately if it is already gone.
-pub fn waitExit(io: std.Io, pid: i64) void {
-    const fd = pidfd(pid) orelse return;
-    defer _ = linux.close(fd);
-
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (true) {
-        // A pidfd reports POLLIN once the process has terminated.
-        if (std.posix.poll(&fds, -1)) |_| {
-            if (fds[0].revents != 0) return;
-        } else |_| {
-            // Degrade to polling liveness if poll is interrupted/unavailable.
-            while (alive(pid)) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
-            return;
-        }
-    }
-}
-
-test "alive tracks a spawned child across its exit" {
+test "distinguish invalid PIDs from a process that has exited" {
+    try std.testing.expectError(error.InvalidPid, open(0));
+    try std.testing.expectError(error.InvalidPid, open(1 << 32));
     const io = std.testing.io;
-
     var child = try std.process.spawn(io, .{ .argv = &.{ "sleep", "10" } });
-    const pid: i64 = @intCast(child.id.?);
-    try std.testing.expect(alive(pid));
-
-    child.kill(io); // sends SIGTERM and reaps, freeing the pid
-    try std.testing.expect(!alive(pid));
-    try std.testing.expect(!alive(1 << 30)); // a pid that never existed
-}
-
-test "waitExit returns once the process is gone" {
-    const io = std.testing.io;
-    var child = try std.process.spawn(io, .{ .argv = &.{ "true", "" } });
-    const pid: i64 = @intCast(child.id.?);
-    _ = try child.wait(io);
-    waitExit(io, pid); // already exited+reaped → must return immediately
+    errdefer if (child.id != null) child.kill(io);
+    const pid = child.id.?;
+    const fd = try open(pid) orelse return error.TestUnexpectedResult;
+    defer _ = linux.close(fd);
+    child.kill(io);
+    try waitExit(fd);
+    try std.testing.expect(try open(pid) == null);
 }

@@ -24,19 +24,20 @@ pub fn main(init: std.process.Init) !void {
 
     redirectStderrToLog(alloc, io, env);
 
-    const pid = focus.focusedPid(alloc, io) catch {
-        log.err("hotkey: could not determine the focused window (is the recall-focus GNOME extension enabled?)", .{});
-        return;
+    const pid = focus.focusedPid(alloc, io) catch |err| {
+        log.err("hotkey: check the Recall Focus GNOME extension: {}", .{err});
+        return err;
     };
     log.debug("hotkey: focused pid={d}", .{pid});
 
     const master = focus.masterFdFor(io, pid) catch |err| {
-        log.err("{s}", .{switch (err) {
+        const hint: []const u8 = switch (err) {
             error.NeedPtraceCap => cap_hint,
             error.NoPtyMaster => "hotkey: the focused window is not a terminal",
             else => "hotkey: could not reach the focused terminal",
-        }});
-        return;
+        };
+        log.err("{s} ({})", .{ hint, err });
+        return err;
     };
     defer _ = linux.close(master);
 
@@ -44,20 +45,31 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(pts);
     log.debug("hotkey: pts={s}", .{pts});
 
-    const db_path = state_db.defaultPath(alloc, io, env) catch null;
-    defer if (db_path) |p| alloc.free(p);
-    var db: ?sqlite.Db = if (db_path) |p| state_db.openState(p) catch null else null;
-    if (db) |*database| {
-        defer database.deinit();
-        if (try active.read(alloc, database, pts)) |owned_const| {
-            var owned = owned_const;
-            defer owned.deinit();
-            if (liveness.alive(owned.record.attach_pid)) {
-                log.info("hotkey: managed attach {s}:{s}; detach + reselect", .{ owned.record.host, owned.record.session });
-                return managed(alloc, io, database, master, owned.record);
-            }
-            active.remove(database, pts) catch |err| log.warn("hotkey: could not remove stale attach state: {}", .{err});
+    const db_path = state_db.defaultPath(alloc, io, env) catch |err| {
+        log.err("hotkey: cannot resolve the Recall data directory: {}", .{err});
+        return err;
+    };
+    defer alloc.free(db_path);
+    var database = state_db.openState(db_path) catch |err| {
+        log.err("hotkey: cannot open {s}: {}", .{ db_path, err });
+        return err;
+    };
+    defer database.deinit();
+    if (try active.read(alloc, &database, pts)) |record| {
+        var owned = record;
+        defer owned.deinit();
+        const attach_pid = owned.record.attach_pid;
+        const process = liveness.open(attach_pid) catch |err| {
+            log.err("hotkey: cannot inspect attach process {d}: {}", .{ attach_pid, err });
+            return err;
+        };
+        if (process) |fd| {
+            defer _ = linux.close(fd);
+            log.info("hotkey: switching from {s}:{s}", .{ owned.record.host, owned.record.session });
+            return managed(alloc, fd, &database, master, owned.record);
         }
+        active.remove(&database, pts) catch |err|
+            log.warn("hotkey: could not remove stale attach state: {}", .{err});
     }
 
     // At-shell case: the terminal's foreground process is a login shell.
@@ -107,7 +119,7 @@ fn openHotkeyLogAt(alloc: std.mem.Allocator, base: []const u8) !std.Io.File {
 
 fn managed(
     alloc: std.mem.Allocator,
-    io: std.Io,
+    pidfd: i32,
     database: *sqlite.Db,
     master: i32,
     rec: active.Record,
@@ -119,7 +131,7 @@ fn managed(
     defer seq.deinit(alloc);
 
     try injectFd(master, seq.sequence_bytes);
-    liveness.waitExit(io, rec.attach_pid);
+    try liveness.waitExit(pidfd);
 
     const fallback = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ rec.host, rec.session });
     defer alloc.free(fallback);
