@@ -3,7 +3,7 @@ const arg_cli = @import("cli");
 
 pub const ParseError = arg_cli.ParseError || error{ EmptyName, BadFallback };
 
-pub const Command = union(enum) {
+const Arguments = union(enum) {
     list: List,
     select: Select,
     tickets: void,
@@ -19,13 +19,13 @@ pub const Command = union(enum) {
     };
 };
 
-/// The top-level `--help` screen, generated from `Command` at comptime.
-pub const usage = arg_cli.help(Command, "recall");
+/// The top-level `--help` screen, generated from `Arguments` at comptime.
+pub const usage = arg_cli.help(Arguments, "recall");
 
 /// The help screen for `recall --help` / `recall <command> --help`, or null
 /// when no help flag is present.
 pub fn helpText(args: []const [:0]const u8) ?[]const u8 {
-    return arg_cli.helpFor(Command, "recall", args);
+    return arg_cli.helpFor(Arguments, "recall", args);
 }
 
 pub const List = struct {
@@ -35,7 +35,7 @@ pub const List = struct {
     pub const descriptions = .{ .no_color = "disable colored output" };
 };
 
-pub const Select = struct {
+const Select = struct {
     fallback: ?[]const u8 = null,
     name: ?[]const u8 = null,
 
@@ -52,39 +52,43 @@ pub const HostSession = struct {
     session: []const u8,
 };
 
+/// Session names and host IDs borrow the argument storage.
+pub const Command = union(enum) {
+    list: List,
+    select: struct { name: ?[]const u8, fallback: ?HostSession },
+    tickets,
+    version,
+};
+
 pub fn parse(args: []const [:0]const u8, offending: *?[]const u8) ParseError!Command {
     var parser = arg_cli.Parser.init(args);
-    const command = arg_cli.parse(Command, &parser) catch |err| {
+    const command = arg_cli.parse(Arguments, &parser) catch |err| {
         offending.* = parser.offending;
         return err;
     };
-    try validate(command, offending);
     offending.* = null;
-    return command;
-}
-
-pub fn splitHostSession(spec: []const u8) ParseError!HostSession {
-    const sep = std.mem.indexOfScalar(u8, spec, ':') orelse return error.BadFallback;
-    if (sep == 0 or sep + 1 == spec.len) return error.BadFallback;
-    return .{ .host = spec[0..sep], .session = spec[sep + 1 ..] };
-}
-
-fn validate(command: Command, offending: *?[]const u8) ParseError!void {
-    switch (command) {
-        .select => |select| {
+    return switch (command) {
+        .list => |list| .{ .list = list },
+        .tickets => .tickets,
+        .version => .version,
+        .select => |select| blk: {
             if (select.name) |name| if (name.len == 0) {
                 offending.* = name;
                 return error.EmptyName;
             };
-            if (select.fallback) |fallback| {
-                _ = splitHostSession(fallback) catch |err| {
-                    offending.* = fallback;
-                    return err;
-                };
-            }
+            const fallback = if (select.fallback) |spec| splitHostSession(spec) catch |err| {
+                offending.* = spec;
+                return err;
+            } else null;
+            break :blk .{ .select = .{ .name = select.name, .fallback = fallback } };
         },
-        else => {},
-    }
+    };
+}
+
+fn splitHostSession(spec: []const u8) error{BadFallback}!HostSession {
+    const sep = std.mem.indexOfScalar(u8, spec, ':') orelse return error.BadFallback;
+    if (sep == 0 or sep + 1 == spec.len) return error.BadFallback;
+    return .{ .host = spec[0..sep], .session = spec[sep + 1 ..] };
 }
 
 test "parses list options" {
@@ -100,7 +104,9 @@ test "parses select name and fallback" {
 
     try std.testing.expect((try parse(&.{"select"}, &offending)).select.name == null);
     try std.testing.expectEqualStrings("work", (try parse(&.{ "select", "work" }, &offending)).select.name.?);
-    try std.testing.expectEqualStrings("devbox:rop", (try parse(&.{ "select", "--fallback", "devbox:rop" }, &offending)).select.fallback.?);
+    const cmd = try parse(&.{ "select", "--fallback", "devbox:rop" }, &offending);
+    try std.testing.expectEqualStrings("devbox", cmd.select.fallback.?.host);
+    try std.testing.expectEqualStrings("rop", cmd.select.fallback.?.session);
     try std.testing.expectError(error.UnexpectedArgument, parse(&.{ "select", "a", "b" }, &offending));
     try std.testing.expectError(error.MissingValue, parse(&.{ "select", "--fallback" }, &offending));
 }

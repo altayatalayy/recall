@@ -31,25 +31,16 @@ pub fn freeCandidates(alloc: std.mem.Allocator, cands: []Candidate) void {
     alloc.free(cands);
 }
 
-pub fn dropSession(
-    alloc: std.mem.Allocator,
-    cands: []Candidate,
-    host: []const u8,
-    session: []const u8,
-) []Candidate {
-    var w: usize = 0;
-    for (cands) |cand| {
-        const matches = cand.name != null and
-            std.mem.eql(u8, cand.host_id, host) and std.mem.eql(u8, cand.name.?, session);
-        if (matches) {
-            var dropped = cand;
-            dropped.deinit(alloc);
-        } else {
-            cands[w] = cand;
-            w += 1;
+/// Move the unique matching session to the end. The caller still owns the full slice.
+pub fn excludeSession(cands: []Candidate, host: []const u8, session: []const u8) []Candidate {
+    for (cands, 0..) |cand, i| {
+        const name = cand.name orelse continue;
+        if (std.mem.eql(u8, cand.host_id, host) and std.mem.eql(u8, name, session)) {
+            std.mem.rotate(Candidate, cands[i..], 1);
+            return cands[0 .. cands.len - 1];
         }
     }
-    return cands[0..w];
+    return cands;
 }
 
 pub fn buildCandidates(
@@ -84,7 +75,7 @@ fn appendHost(
 ) !void {
     const reachable = (try tmux.db.getHostOnline(db, host.id)) orelse false;
     if (!reachable) {
-        var cand = try makeCandidate(alloc, host.id, host.alias, null, null);
+        var cand = try makeCandidate(alloc, host.id, host.alias, null);
         errdefer cand.deinit(alloc);
         try cands.append(alloc, cand);
         return;
@@ -106,15 +97,9 @@ fn appendHost(
     for (names) |name| {
         if (exclude) |e| if (std.mem.eql(u8, e, name)) continue;
 
-        var cand = try makeCandidate(
-            alloc,
-            host.id,
-            host.alias,
-            name,
-            ticketFor(alloc, io, db, cfg, name),
-        );
-        errdefer cand.deinit(alloc);
-        try cands.append(alloc, cand);
+        var cand = try makeCandidate(alloc, host.id, host.alias, name);
+        cand.task = ticketFor(alloc, io, db, cfg, name);
+        cands.appendAssumeCapacity(cand);
     }
 }
 
@@ -123,17 +108,18 @@ fn makeCandidate(
     host_id: []const u8,
     host_alias: []const u8,
     name: ?[]const u8,
-    task: ?ado.model.Task,
 ) !Candidate {
     const owned_host_id = try alloc.dupe(u8, host_id);
     errdefer alloc.free(owned_host_id);
     const owned_host_alias = try alloc.dupe(u8, host_alias);
     errdefer alloc.free(owned_host_alias);
     const owned_name = if (name) |n| try alloc.dupe(u8, n) else null;
-    errdefer if (owned_name) |n| alloc.free(n);
-    var owned_task = task;
-    errdefer if (owned_task) |*t| t.deinit(alloc);
-    return .{ .host_id = owned_host_id, .host_alias = owned_host_alias, .name = owned_name, .task = owned_task };
+    return .{
+        .host_id = owned_host_id,
+        .host_alias = owned_host_alias,
+        .name = owned_name,
+        .task = null,
+    };
 }
 
 fn lessThan(_: void, a: Candidate, b: Candidate) bool {
@@ -178,7 +164,7 @@ fn ticketFor(
 }
 
 fn testCand(alloc: std.mem.Allocator, host: []const u8, name: []const u8) !Candidate {
-    return makeCandidate(alloc, host, host, name, null);
+    return makeCandidate(alloc, host, host, name);
 }
 
 test "buildCandidates lists a reachable host's sessions" {
@@ -269,65 +255,17 @@ test "buildCandidates excludes active local session when inside tmux" {
     try std.testing.expectEqualStrings("other", cands[0].name.?);
 }
 
-test "dropSession removes the matching host+session and frees it" {
+test "excludeSession preserves order and matches stable host ID and session" {
     const alloc = std.testing.allocator;
     const cands = try alloc.alloc(Candidate, 3);
-    cands[0] = try testCand(alloc, "local", "a");
-    cands[1] = try testCand(alloc, "devbox", "b");
-    cands[2] = try testCand(alloc, "local", "c");
+    cands[0] = try testCand(alloc, "local", "shell");
+    cands[1] = try makeCandidate(alloc, "prod", "work", "shell");
+    cands[2] = try testCand(alloc, "prod", "other");
+    defer freeCandidates(alloc, cands);
 
-    const view = dropSession(alloc, cands, "devbox", "b");
-    defer {
-        for (view) |*cand| cand.deinit(alloc);
-        alloc.free(cands);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), view.len);
-    try std.testing.expectEqualStrings("a", view[0].name.?);
-    try std.testing.expectEqualStrings("c", view[1].name.?);
-}
-
-test "dropSession keeps a same-name session on a different host" {
-    const alloc = std.testing.allocator;
-    const cands = try alloc.alloc(Candidate, 2);
-    cands[0] = try testCand(alloc, "local", "rop");
-    cands[1] = try testCand(alloc, "devbox", "rop");
-
-    const view = dropSession(alloc, cands, "devbox", "rop");
-    defer {
-        for (view) |*cand| cand.deinit(alloc);
-        alloc.free(cands);
-    }
-
-    try std.testing.expectEqual(@as(usize, 1), view.len);
+    try std.testing.expectEqual(3, excludeSession(cands, "work", "shell").len);
+    const view = excludeSession(cands, "prod", "shell");
+    try std.testing.expectEqual(2, view.len);
     try std.testing.expectEqualStrings("local", view[0].host_id);
-    try std.testing.expectEqualStrings("local", view[0].host_alias);
-}
-
-test "dropSession matches stable host id, not alias" {
-    const alloc = std.testing.allocator;
-    const cands = try alloc.alloc(Candidate, 1);
-    cands[0] = try makeCandidate(alloc, "prod-use1", "work", "shell", null);
-
-    var view = dropSession(alloc, cands, "work", "shell");
-    try std.testing.expectEqual(@as(usize, 1), view.len);
-
-    view = dropSession(alloc, view, "prod-use1", "shell");
-    defer alloc.free(cands);
-    try std.testing.expectEqual(@as(usize, 0), view.len);
-}
-
-test "dropSession with no match keeps every candidate" {
-    const alloc = std.testing.allocator;
-    const cands = try alloc.alloc(Candidate, 2);
-    cands[0] = try testCand(alloc, "local", "a");
-    cands[1] = try testCand(alloc, "local", "b");
-
-    const view = dropSession(alloc, cands, "local", "missing");
-    defer {
-        for (view) |*cand| cand.deinit(alloc);
-        alloc.free(cands);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), view.len);
+    try std.testing.expectEqualStrings("other", view[1].name.?);
 }

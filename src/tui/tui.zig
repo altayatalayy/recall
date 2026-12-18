@@ -6,6 +6,7 @@ const state_mod = @import("state.zig");
 pub const candidates = @import("candidates.zig");
 pub const view = @import("view.zig");
 
+/// Returns a shallow selection borrowed from cands.
 pub fn run(
     alloc: std.mem.Allocator,
     cands: []const candidates.Candidate,
@@ -46,10 +47,7 @@ pub fn run(
                 switch (try handleKey(&st, key)) {
                     .none => {},
                     .cancel => return null,
-                    .pick => |picked| {
-                        const name = picked.name.?;
-                        return try duplicateSelection(alloc, picked.host_id, picked.host_alias, name);
-                    },
+                    .pick => |picked| return picked,
                 }
             },
         }
@@ -64,21 +62,6 @@ const Action = union(enum) {
     cancel,
     pick: candidates.Candidate,
 };
-
-fn duplicateSelection(
-    alloc: std.mem.Allocator,
-    host_id: []const u8,
-    host_alias: []const u8,
-    name: []const u8,
-) !candidates.Candidate {
-    const owned_host_id = try alloc.dupe(u8, host_id);
-    errdefer alloc.free(owned_host_id);
-    const owned_host_alias = try alloc.dupe(u8, host_alias);
-    errdefer alloc.free(owned_host_alias);
-    const owned_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(owned_name);
-    return .{ .host_id = owned_host_id, .host_alias = owned_host_alias, .name = owned_name, .task = null };
-}
 
 fn handleKey(st: *state_mod.State, key: tui.input.Key) !Action {
     switch (key) {
