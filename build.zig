@@ -145,8 +145,7 @@ pub fn build(b: *std.Build) void {
         .root_module = daemon_mod,
     });
     const run_daemon_tests = b.addRunArtifact(daemon_tests);
-    // Both suites use the same isolated tmux socket.
-    run_daemon_tests.step.dependOn(&run_unit_tests.step);
+    run_unit_tests.has_side_effects = true;
     run_daemon_tests.has_side_effects = true;
 
     const hotkey_tests = b.addTest(.{
@@ -155,6 +154,7 @@ pub fn build(b: *std.Build) void {
     const run_hotkey_tests = b.addRunArtifact(hotkey_tests);
 
     const test_step = b.step("test", "Run all tests");
+    test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_daemon_tests.step);
     test_step.dependOn(&run_hotkey_tests.step);
 
@@ -162,10 +162,10 @@ pub fn build(b: *std.Build) void {
     const e2e_build = b.addSystemCommand(&.{
         "docker",
         "build",
-        "-q",
-        "-t",
+        "--quiet",
+        "--tag",
         e2e_image,
-        "-f",
+        "--file",
         "tests/Dockerfile",
         ".",
     });

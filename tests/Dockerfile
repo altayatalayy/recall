@@ -7,7 +7,7 @@ ENV LC_ALL=C.UTF-8
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
- && apt-get install -y --no-install-recommends \
+ && apt-get install --yes --no-install-recommends \
     bash \
     coreutils \
     expect \
@@ -19,6 +19,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 COPY zig-out/bin/recall /usr/local/bin/recall
 COPY zig-out/bin/recall-daemon /usr/local/bin/recall-daemon
+COPY zig-out/bin/recall-hotkey /usr/local/bin/recall-hotkey
 COPY tests/hosts.drop-b.json /etc/recall/hosts.drop-b.json
 COPY tests/hosts.initial.json /etc/recall/hosts.initial.json
 COPY tests/attach.expect /etc/recall/attach.expect

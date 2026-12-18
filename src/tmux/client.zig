@@ -644,11 +644,13 @@ const testutil = @import("testutil.zig");
 test "getSessions reflects a freshly created session" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "main" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "main" });
 
-    var state = try getSessions(alloc, io, &testutil.transport);
+    var state = try getSessions(alloc, io, &server.transport);
     defer state.deinit(alloc);
 
     try std.testing.expectEqualStrings("", state.active_session_name);
@@ -661,12 +663,14 @@ test "getSessions reflects a freshly created session" {
 test "getSessionSnapshot deduplicates live sessions from pane output" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "main" });
-    try testutil.run(alloc, io, &.{ "split-window", "-t", "main:0" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "main" });
+    try server.run(&.{ "split-window", "-t", "main:0" });
 
-    var snapshot = (try getSessionSnapshot(alloc, io, &testutil.transport)) orelse return error.TestUnexpectedResult;
+    var snapshot = (try getSessionSnapshot(alloc, io, &server.transport)) orelse return error.TestUnexpectedResult;
     defer snapshot.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), snapshot.live.count());
@@ -692,15 +696,17 @@ test "session lookup distinguishes an absent server from a failed connection" {
 test "hasSession does not prefix-match the monitor session" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", monitor_session_name });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", monitor_session_name });
 
-    try std.testing.expect(try hasSession(alloc, io, &testutil.transport, monitor_session_name));
-    try std.testing.expect(!try hasSession(alloc, io, &testutil.transport, "recall"));
+    try std.testing.expect(try hasSession(alloc, io, &server.transport, monitor_session_name));
+    try std.testing.expect(!try hasSession(alloc, io, &server.transport, "recall"));
 
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "recall" });
-    try std.testing.expect(try hasSession(alloc, io, &testutil.transport, "recall"));
+    try server.run(&.{ "new-session", "-d", "-s", "recall" });
+    try std.testing.expect(try hasSession(alloc, io, &server.transport, "recall"));
 }
 
 test "activeSessionFromClients skips monitor clients" {
@@ -773,15 +779,17 @@ test "findDetachKey parses list-keys output and accepts detach-client only" {
 test "discoverDetachSequence queries detach binding from tmux" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
 
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "work" });
-    try testutil.run(alloc, io, &.{ "set-option", "-g", "prefix", "C-a" });
-    try testutil.run(alloc, io, &.{ "unbind-key", "-T", "prefix", "d" });
-    try testutil.run(alloc, io, &.{ "bind-key", "-T", "prefix", "x", "detach-client" });
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
+    try server.run(&.{ "set-option", "-g", "prefix", "C-a" });
+    try server.run(&.{ "unbind-key", "-T", "prefix", "d" });
+    try server.run(&.{ "bind-key", "-T", "prefix", "x", "detach-client" });
 
-    var seq = try discoverDetachSequence(alloc, io, &testutil.transport, "work");
+    var seq = try discoverDetachSequence(alloc, io, &server.transport, "work");
     defer seq.deinit(alloc);
 
     try std.testing.expectEqualStrings("C-a", seq.prefix_key);
@@ -794,19 +802,21 @@ test "discoverDetachSequence queries detach binding from tmux" {
 test "restoreSession recreates a killed session" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "work" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
 
-    var snapshot = try getSessions(alloc, io, &testutil.transport);
+    var snapshot = try getSessions(alloc, io, &server.transport);
     defer snapshot.deinit(alloc);
 
-    try testutil.run(alloc, io, &.{ "kill-session", "-t", "work" });
-    try std.testing.expect(!try hasSession(alloc, io, &testutil.transport, "work"));
+    try server.run(&.{ "kill-session", "-t", "work" });
+    try std.testing.expect(!try hasSession(alloc, io, &server.transport, "work"));
 
-    try restoreSession(alloc, io, &testutil.transport, "work", snapshot.sessions.getPtr("work").?);
+    try restoreSession(alloc, io, &server.transport, "work", snapshot.sessions.getPtr("work").?);
 
-    var now = try getSessions(alloc, io, &testutil.transport);
+    var now = try getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
 }
@@ -815,18 +825,20 @@ test "restoreSession with no server creates only the named session" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     // Snapshot a real session first so we restore from a valid layout string.
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io); // also reaps the server restoreSession recreates
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "src" });
-    var snapshot = try getSessions(alloc, io, &testutil.transport);
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "src" });
+    var snapshot = try getSessions(alloc, io, &server.transport);
     defer snapshot.deinit(alloc);
 
-    testutil.killServer(alloc, io); // tear the whole server down to simulate "no server"
-    try std.testing.expect((try getSessionSnapshot(alloc, io, &testutil.transport)) == null);
+    server.stop(); // tear the whole server down to simulate "no server"
+    try std.testing.expect((try getSessionSnapshot(alloc, io, &server.transport)) == null);
 
-    try restoreSession(alloc, io, &testutil.transport, "src", snapshot.sessions.getPtr("src").?);
+    try restoreSession(alloc, io, &server.transport, "src", snapshot.sessions.getPtr("src").?);
 
-    var restored = try getSessions(alloc, io, &testutil.transport);
+    var restored = try getSessions(alloc, io, &server.transport);
     defer restored.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), restored.sessions.count());
     try std.testing.expect(restored.sessions.contains("src"));

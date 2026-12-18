@@ -52,8 +52,8 @@ fail() {
   echo "e2e: $*" >&2
   dump_command "recall list --no-color" recall list --no-color
   dump_db
-  [ -f "$log" ] && dump_command "daemon log" tail -n 120 "$log"
-  [ -f "$sshd_log" ] && dump_command "sshd log" tail -n 80 "$sshd_log"
+  [ -f "$log" ] && dump_command "daemon log" tail --lines=120 "$log"
+  [ -f "$sshd_log" ] && dump_command "sshd log" tail --lines=80 "$sshd_log"
   exit 1
 }
 
@@ -231,10 +231,10 @@ ssh_ready() {
 }
 
 start_ssh() {
-  mkdir -p /run/sshd /root/.ssh "$(dirname "$ssh_key")" || fail "SSH fixture setup failed"
+  mkdir --parents /run/sshd /root/.ssh "$(dirname "$ssh_key")" || fail "SSH fixture setup failed"
   chmod 700 /root/.ssh || fail "SSH fixture setup failed"
   ssh-keygen -A >/dev/null || fail "SSH fixture setup failed"
-  rm -f "$ssh_key" "$ssh_key.pub" || fail "SSH fixture setup failed"
+  rm --force "$ssh_key" "$ssh_key.pub" || fail "SSH fixture setup failed"
   ssh-keygen -t ed25519 -N '' -q -f "$ssh_key" >/dev/null || fail "SSH fixture setup failed"
   cp "$ssh_key.pub" /root/.ssh/authorized_keys || fail "SSH fixture setup failed"
   chmod 600 /root/.ssh/authorized_keys || fail "SSH fixture setup failed"
@@ -258,7 +258,7 @@ start_named_tmux() {
 }
 
 start_flap_server() {
-  mkdir -p "$tmux_dir/flap" || fail "cannot create socket directory"
+  mkdir --parents "$tmux_dir/flap" || fail "cannot create socket directory"
   tmux -S "$tmux_dir/flap/socket" new-session -d -s "$1" || fail "cannot start $1"
 }
 
@@ -501,11 +501,31 @@ test_daemon_shutdown() {
   list_contains_all "[local-a] alpha" "[ssh-c] remote" || fail "lost state after shutdown"
 }
 
-mkdir -p "$cfg_dir" "$XDG_DATA_HOME" "$tmux_dir" || fail "cannot create test directories"
-recall version || fail "CLI startup failed"
-if recall invalid >/dev/null 2>&1; then
-  fail "invalid command succeeded"
-fi
+test_cli() {
+  say "CLI startup and error reporting"
+  write_hosts <<< '{'
+  recall version || fail "version requires valid configuration"
+  recall --help >/dev/null || fail "help requires valid configuration"
+  recall list --help >/dev/null || fail "list help requires valid configuration"
+  if recall invalid > /dev/null 2>"$base/invalid.log"; then
+    fail "invalid command succeeded"
+  fi
+  grep --quiet "invalid command line" "$base/invalid.log" || fail "missing argument diagnostic"
+  [[ ! -e $db_path ]] || fail "CLI metadata commands opened the database"
+  if recall version >/dev/full 2>"$base/output.log"; then
+    fail "version ignored an output failure"
+  fi
+  if recall list >/dev/null 2>"$base/config.log"; then
+    fail "list accepted malformed configuration"
+  fi
+  grep --fixed-strings --quiet "$cfg_path" "$base/config.log" || fail "missing config path"
+}
+
+for tool in recall recall-daemon recall-hotkey tmux expect ssh ssh-keygen sqlite3; do
+  command -v "$tool" >/dev/null || fail "missing $tool"
+done
+mkdir --parents "$cfg_dir" "$XDG_DATA_HOME" "$tmux_dir" || fail "cannot create test directories"
+test_cli
 start_ssh
 start_tmux_fixtures
 write_hosts_fixture initial

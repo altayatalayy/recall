@@ -180,16 +180,18 @@ fn benchTransportBuild(alloc: std.mem.Allocator, iterations: usize) !usize {
 }
 
 fn runTmuxSnapshot(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
-    try tmux_testutil.start(backing, io);
-    defer tmux_testutil.killServer(backing, io);
-    try seedTmuxSnapshot(backing, io);
+    var server: tmux_testutil.Server = undefined;
+    server.init(backing, io);
+    defer server.stop();
+    try server.start();
+    try seedTmuxSnapshot(&server);
 
     const iterations = 25;
     var counter = CountingAllocator.init(backing);
     const alloc = counter.allocator();
 
     const start = std.Io.Timestamp.now(io, .awake);
-    const result = try benchTmuxSnapshot(alloc, io, iterations);
+    const result = try benchTmuxSnapshot(alloc, io, &server.transport, iterations);
     const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
 
     try writeRow(out, .{
@@ -201,22 +203,22 @@ fn runTmuxSnapshot(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) 
     });
 }
 
-fn seedTmuxSnapshot(alloc: std.mem.Allocator, io: std.Io) !void {
-    try tmux_testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "alpha", "-c", "/tmp" });
-    try tmux_testutil.run(alloc, io, &.{
+fn seedTmuxSnapshot(server: *const tmux_testutil.Server) !void {
+    try server.run(&.{ "new-session", "-d", "-s", "alpha", "-c", "/tmp" });
+    try server.run(&.{
         "new-window", "-d", "-t", "alpha", "-n", "edit", "-c", "/tmp",
     });
-    try tmux_testutil.run(alloc, io, &.{ "split-window", "-t", "alpha:0", "-c", "/tmp" });
-    try tmux_testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "beta", "-c", "/tmp" });
+    try server.run(&.{ "split-window", "-t", "alpha:0", "-c", "/tmp" });
+    try server.run(&.{ "new-session", "-d", "-s", "beta", "-c", "/tmp" });
 }
 
-fn benchTmuxSnapshot(alloc: std.mem.Allocator, io: std.Io, iterations: usize) !usize {
+fn benchTmuxSnapshot(alloc: std.mem.Allocator, io: std.Io, host: *const Transport, iterations: usize) !usize {
     var checksum: usize = 0;
     for (0..iterations) |_| {
         var snapshot = try client.getSessionSnapshot(
             alloc,
             io,
-            &tmux_testutil.transport,
+            host,
         ) orelse return error.TmuxUnavailable;
         defer snapshot.deinit(alloc);
         checksum += snapshot.live.count();

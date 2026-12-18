@@ -203,18 +203,20 @@ test "reconcile keeps missing live sessions as restorable snapshots" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "keep" });
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "drop" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "keep" });
+    try server.run(&.{ "new-session", "-d", "-s", "drop" });
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
 
     try rec.reconcile();
     try std.testing.expectEqual(@as(usize, 2), rec.known.count());
 
-    try testutil.run(alloc, io, &.{ "kill-session", "-t", "drop" });
+    try server.run(&.{ "kill-session", "-t", "drop" });
     try rec.reconcile();
 
     var drop = (try db.loadSession(alloc, database, "test", "drop")) orelse return error.TestUnexpectedResult;
@@ -230,15 +232,17 @@ test "reconcile is a no-op when the server is gone" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "work" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
     try rec.reconcile();
 
-    testutil.killServer(alloc, io);
+    server.stop();
     try rec.reconcile();
 
     var work = (try db.loadSession(alloc, database, "test", "work")) orelse return error.TestUnexpectedResult;
@@ -252,17 +256,19 @@ test "reconcile preserves sessions across a server restart" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "config" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "config" });
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
     try rec.reconcile();
 
-    testutil.killServer(alloc, io);
-    try testutil.start(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "replacement" });
+    server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "replacement" });
     try rec.reconcile();
 
     const names = try db.listSessionNames(alloc, database, "test");
@@ -283,15 +289,17 @@ test "reconcile removes the old DB row when a live session is renamed" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "before" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "before" });
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
     try rec.reconcile();
 
-    try testutil.run(alloc, io, &.{ "rename-session", "-t", "before", "after" });
+    try server.run(&.{ "rename-session", "-t", "before", "after" });
     try rec.reconcile();
 
     try std.testing.expect((try db.loadSession(alloc, database, "test", "before")) == null);
@@ -314,28 +322,30 @@ test "integration: a session survives reconcile -> DB -> restore" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
-    defer testutil.killServer(alloc, io);
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
 
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "proj" });
-    try testutil.run(alloc, io, &.{ "new-window", "-t", "proj" });
+    try server.run(&.{ "new-session", "-d", "-s", "proj" });
+    try server.run(&.{ "new-window", "-t", "proj" });
 
-    var original = try client.getSessions(alloc, io, &testutil.transport);
+    var original = try client.getSessions(alloc, io, &server.transport);
     defer original.deinit(alloc);
     const before = original.sessions.getPtr("proj") orelse return error.TestUnexpectedResult;
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
     try rec.reconcile();
 
-    try testutil.run(alloc, io, &.{ "kill-session", "-t", "proj" });
-    try std.testing.expect(!try client.hasSession(alloc, io, &testutil.transport, "proj"));
+    try server.run(&.{ "kill-session", "-t", "proj" });
+    try std.testing.expect(!try client.hasSession(alloc, io, &server.transport, "proj"));
 
     var loaded = (try db.loadSession(alloc, database, "test", "proj")) orelse return error.TestUnexpectedResult;
     defer loaded.deinit(alloc);
-    try client.restoreSession(alloc, io, &testutil.transport, "proj", &loaded);
+    try client.restoreSession(alloc, io, &server.transport, "proj", &loaded);
 
-    var now = try client.getSessions(alloc, io, &testutil.transport);
+    var now = try client.getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);
     const after = now.sessions.getPtr("proj") orelse return error.TestUnexpectedResult;
     try std.testing.expect(model.Session.eql(before, after));

@@ -1,0 +1,8 @@
+**
+!zig-out/bin/recall
+!zig-out/bin/recall-daemon
+!zig-out/bin/recall-hotkey
+!tests/hosts.*.json
+!tests/attach.expect
+!tests/fake-docker
+!tests/run.sh

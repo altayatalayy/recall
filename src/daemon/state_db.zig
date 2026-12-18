@@ -48,27 +48,21 @@ pub fn inodeOf(io: std.Io, path: []const u8) ?std.Io.File.INode {
     return st.inode;
 }
 
-fn cleanupDb(io: std.Io, alloc: std.mem.Allocator, path: []const u8) void {
-    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
-        const p = std.fmt.allocPrint(alloc, "{s}{s}", .{ path, suffix }) catch continue;
-        defer alloc.free(p);
-        std.Io.Dir.deleteFileAbsolute(io, p) catch {};
-    }
-}
-
 test "recreates the state db after it is deleted" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const db_path = "/tmp/recall-db-recreate-test.db";
-    cleanupDb(io, alloc, db_path);
-    defer cleanupDb(io, alloc, db_path);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/state.db", .{
+        &tmp.sub_path,
+    }, 0);
+    defer alloc.free(db_path);
 
     var state = try StateDb.open(io, db_path);
     defer state.deinit();
     const first = inodeOf(io, db_path) orelse return error.TestUnexpectedResult;
 
-    cleanupDb(io, alloc, db_path);
+    try tmp.dir.deleteFile(io, "state.db");
     try std.testing.expect(inodeOf(io, db_path) == null);
 
     state.recover("test");

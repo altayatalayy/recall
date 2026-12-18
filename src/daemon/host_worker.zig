@@ -125,19 +125,20 @@ test "control session is created, hidden from listings, and never persisted" {
     defer connection.deinit();
     const database = &connection;
 
-    testutil.killServer(alloc, io);
-    defer testutil.killServer(alloc, io);
-    try ensureServer(alloc, io, &testutil.transport);
-    try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "work" });
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try ensureServer(alloc, io, &server.transport);
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
 
-    try std.testing.expect(try client.hasSession(alloc, io, &testutil.transport, client.monitor_session_name));
+    try std.testing.expect(try client.hasSession(alloc, io, &server.transport, client.monitor_session_name));
 
-    var state = try client.getSessions(alloc, io, &testutil.transport);
+    var state = try client.getSessions(alloc, io, &server.transport);
     defer state.deinit(alloc);
     try std.testing.expect(state.sessions.getPtr("work") != null);
     try std.testing.expect(state.sessions.getPtr(client.monitor_session_name) == null);
 
-    var rec = Reconciler.init(alloc, io, database, &testutil.transport);
+    var rec = Reconciler.init(alloc, io, database, &server.transport);
     defer rec.deinit();
     try rec.reconcile();
     var work = (try db.loadSession(alloc, database, "test", "work")) orelse return error.TestUnexpectedResult;
