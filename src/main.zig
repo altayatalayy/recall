@@ -247,7 +247,17 @@ fn jumpTo(
     if (std.mem.eql(u8, name, tmux.client.monitor_session_name)) {
         log.err("select: no such session: {s}", .{name});
         return error.SessionNotFound;
-    } else if (try tmux.client.hasSession(alloc, io, host, name)) {
+    }
+
+    const live = tmux.client.hasSession(alloc, io, host, name) catch |err| {
+        switch (err) {
+            error.NoTmuxServer => log.err("no tmux server on {s}. Check recall-daemon", .{host.alias}),
+            error.TmuxConnectionFailed => log.err("check that the tmux client and server versions match on {s}", .{host.alias}),
+            else => {},
+        }
+        return err;
+    };
+    if (live) {
         log.info("select: '{s}' on {s} is live, attaching", .{ name, host.alias });
         try managedAttach(alloc, io, db, host, name, here, term_id);
     } else if (try tmux.db.loadSession(alloc, db, host.id, name)) |loaded| {
@@ -272,7 +282,7 @@ fn managedAttach(
     here: bool,
     term_id: []const u8,
 ) !void {
-    if (here) return tmux.client.attach(alloc, io, host, name, true);
+    if (here) return tmux.client.switchClient(alloc, io, host, name);
 
     var child = try tmux.client.spawnAttach(alloc, io, host, name);
     active.write(db, .{

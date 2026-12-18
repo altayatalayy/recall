@@ -6,8 +6,9 @@ restore an archived one.
 
 ## Build and install
 
+Install tmux and check that `command -v tmux` points to the client you use.
 On x86-64 Linux with Nix flakes, a systemd user session and `sudo`, run this
-from the repository root to install or update Recall.
+from the repository root outside the development shell.
 
 ```sh
 nix run .#install
@@ -18,6 +19,14 @@ ticket timer. The installer uses `sudo` to grant `CAP_SYS_PTRACE` to the hotkey
 helper. On GNOME, the installer uses `gjs` to enable **Recall Focus**. Sign out and
 back in to load the extension. If `gjs` is missing, enable Recall Focus
 manually in GNOME Extensions.
+
+The installer links `~/.local/lib/recall/tmux` to the executable on your PATH.
+The CLI and daemon use that link even when systemd has a different PATH. Upgrades
+at the same path work automatically. If the path changes, rerun the installer.
+
+If a connection fails after a tmux upgrade, check the running server’s version.
+An older server may need its original client until you can safely end its sessions.
+Recall restores archived sessions only after it can list the live sessions.
 
 Run `nix run .#uninstall` to remove Recall and keep your configuration and database.
 

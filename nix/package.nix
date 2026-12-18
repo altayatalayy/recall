@@ -58,7 +58,16 @@ pkgs.stdenv.mkDerivation {
 
   postInstall = ''
     for program in recall recall-daemon; do
-      wrapProgram "$out/bin/$program" --suffix PATH : ${pkgs.lib.makeBinPath runtimeTools}
+      wrapProgram "$out/bin/$program" \
+        --suffix PATH : ${pkgs.lib.makeBinPath runtimeTools} \
+        --run 'tmux_dir="$HOME/.local/lib/recall"
+          if [[ -L "$tmux_dir/tmux" ]]; then
+            if [[ ! -x "$tmux_dir/tmux" ]]; then
+              echo "error: Recall cannot run $tmux_dir/tmux. Install tmux and reinstall Recall." >&2
+              exit 1
+            fi
+            export PATH="$tmux_dir:$PATH"
+          fi'
     done
 
     units="$out/lib/systemd/user"

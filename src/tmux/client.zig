@@ -468,39 +468,57 @@ pub fn hasSession(
     transport: *const Transport,
     name: []const u8,
 ) !bool {
-    const target = try exactSessionTarget(alloc, name);
-    defer alloc.free(target);
-    var cmd = try transport.build(alloc, &.{ "has-session", "-t", target }, false);
+    // has-session returns 1 for both a missing session and a broken connection.
+    var cmd = try transport.build(alloc, &.{ "list-sessions", "-F", "#{session_name}" }, false);
     defer cmd.deinit(alloc);
 
-    var res = try proc.capture(alloc, io, cmd.argv);
-    defer res.deinit(alloc);
-    return switch (res.exit_code orelse return error.CommandFailed) {
-        0 => true,
-        1 => false,
-        else => error.CommandFailed,
+    var res = proc.capture(alloc, io, cmd.argv) catch |err| {
+        if (err == error.FileNotFound) {
+            log.warn("cannot find '{s}' for {s}. Check the installation", .{ cmd.argv[0], transport.alias });
+        }
+        return err;
     };
+    defer res.deinit(alloc);
+    if (res.exit_code != 0) {
+        const message = std.mem.trimEnd(u8, res.stderr, "\r\n");
+        const err = sessionQueryError(message);
+        if (err != error.NoTmuxServer) {
+            log.warn("cannot list sessions on {s} ({any}): {s}", .{ transport.alias, res.term, message });
+        }
+        return err;
+    }
+
+    var names = std.mem.tokenizeScalar(u8, res.stdout, '\n');
+    while (names.next()) |session| {
+        if (std.mem.eql(u8, session, name)) return true;
+    }
+    return false;
 }
 
-/// Bring `name` to the foreground: switch the client when already inside tmux,
-/// otherwise attach (and block until the user detaches).
-pub fn attach(
+fn sessionQueryError(message: []const u8) error{ NoTmuxServer, TmuxConnectionFailed, CommandFailed } {
+    if (std.mem.startsWith(u8, message, "no server running on ") or
+        (std.mem.startsWith(u8, message, "error connecting to ") and
+            std.mem.endsWith(u8, message, "(No such file or directory)")))
+        return error.NoTmuxServer;
+
+    if (std.mem.startsWith(u8, message, "protocol version mismatch") or
+        std.mem.eql(u8, message, "server exited unexpectedly"))
+        return error.TmuxConnectionFailed;
+
+    return error.CommandFailed;
+}
+
+pub fn switchClient(
     alloc: std.mem.Allocator,
     io: std.Io,
     transport: *const Transport,
     name: []const u8,
-    inside_tmux: bool,
 ) !void {
-    if (inside_tmux) {
-        const target = try exactSessionTarget(alloc, name);
-        defer alloc.free(target);
-        var cmd = try transport.build(alloc, &.{ "switch-client", "-t", target }, false);
-        defer cmd.deinit(alloc);
-        return runTmuxServerCmd(alloc, io, cmd.argv);
-    }
-
-    var child = try spawnAttach(alloc, io, transport, name);
-    _ = try child.wait(io);
+    const target = try exactSessionTarget(alloc, name);
+    defer alloc.free(target);
+    var cmd = try transport.build(alloc, &.{ "switch-client", "-t", target }, false);
+    defer cmd.deinit(alloc);
+    try runTmuxServerCmd(alloc, io, cmd.argv);
 }
 
 /// Spawn a foreground `attach-session` and return the child without waiting.
@@ -657,6 +675,18 @@ test "getSessionSnapshot deduplicates live sessions from pane output" {
     const session = snapshot.state.sessions.getPtr("main") orelse return error.TestUnexpectedResult;
     const window = session.windows.getPtr(0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), window.panes.count());
+}
+
+test "session lookup distinguishes an absent server from a failed connection" {
+    try std.testing.expectEqual(error.NoTmuxServer, sessionQueryError("no server running on /tmp/socket"));
+    try std.testing.expectEqual(error.NoTmuxServer, sessionQueryError(
+        "error connecting to /tmp/socket (No such file or directory)",
+    ));
+    try std.testing.expectEqual(error.TmuxConnectionFailed, sessionQueryError("server exited unexpectedly"));
+    try std.testing.expectEqual(error.TmuxConnectionFailed, sessionQueryError(
+        "protocol version mismatch (client 8, server 7)",
+    ));
+    try std.testing.expectEqual(error.CommandFailed, sessionQueryError("error connecting to /tmp/socket (Permission denied)"));
 }
 
 test "hasSession does not prefix-match the monitor session" {

@@ -2,7 +2,7 @@
 
 Recall has two test layers.
 
-Run source tests by default:
+Run source tests with tmux on PATH. The Nix development shell includes it.
 
 ```sh
 zig build test
@@ -72,7 +72,7 @@ build step instead of invoking the script directly on the host.
 | Daemon SIGTERM shutdown and log flush | Limited source coverage | Sends SIGTERM, verifies daemon exits, DB remains readable, and startup log output reached disk | This is lifecycle coverage, not a systemd unit test. |
 | Local attach, fallback attach, managed attach state | Active-state and tmux client tests | `expect` scripts drive real terminal attach/detach and managed switch behavior | Terminal behavior is hard to model in source tests. |
 | SSH/Docker transport argv and tty behavior | `src/tmux/transport.zig` | Container starts sshd, verifies SSH listing plus fallback attach, and covers Docker-over-SSH plus SSH-over-Docker with a fake `docker exec` shim | Network is local to the container; the shim avoids host Docker socket access. |
-| Archived restore | tmux client/reconciler tests | Kills a session and restores it through `recall select --fallback` | Proves DB snapshots can recreate tmux state. |
+| Archived restore | tmux client/reconciler tests | Checks that an unavailable server blocks restore, then tests restoration through `recall select --fallback` | Proves DB snapshots can recreate tmux state. |
 | Hotkey helper artifact | `src/hotkey/*.zig` | Container checks `recall-hotkey` is installed | GNOME focus behavior is out of scope here. |
 
 ## Out Of Scope

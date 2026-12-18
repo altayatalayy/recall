@@ -1,20 +1,8 @@
 const std = @import("std");
 
-fn requireProgram(b: *std.Build, name: []const u8) void {
-    _ = b.findProgram(.{ .names = &.{name} }) orelse {
-        std.debug.print(
-            "error: `{s}` is required by recall but was not found in PATH\n",
-            .{name},
-        );
-        std.process.exit(1);
-    };
-}
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-
-    requireProgram(b, "tmux");
 
     const sqlite = b.dependency("sqlite", .{
         .target = target,

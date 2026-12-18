@@ -40,7 +40,11 @@ pub fn ensureServer(
     io: std.Io,
     transport: *const Transport,
 ) !void {
-    if (!try client.hasSession(alloc, io, transport, client.monitor_session_name)) {
+    const monitoring = client.hasSession(alloc, io, transport, client.monitor_session_name) catch |err| switch (err) {
+        error.NoTmuxServer => false,
+        else => return err,
+    };
+    if (!monitoring) {
         var create = try transport.build(
             alloc,
             &.{ "new-session", "-d", "-s", client.monitor_session_name },
@@ -120,7 +124,7 @@ test "control session is created, hidden from listings, and never persisted" {
     defer connection.deinit();
     const database = &connection;
 
-    try testutil.start(alloc, io);
+    testutil.killServer(alloc, io);
     defer testutil.killServer(alloc, io);
     try ensureServer(alloc, io, &testutil.transport);
     try testutil.run(alloc, io, &.{ "new-session", "-d", "-s", "work" });

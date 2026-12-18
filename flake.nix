@@ -10,7 +10,6 @@
       zig = pkgs.zig_0_17;
 
       runtimeTools = with pkgs; [
-        tmux
         openssh
         sshpass
         docker-client
@@ -59,6 +58,7 @@
           with pkgs;
           runtimeTools
           ++ [
+            tmux
             zig
             zls_0_17
             sqlite

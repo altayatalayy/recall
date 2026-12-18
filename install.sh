@@ -7,6 +7,7 @@ fail() {
 
 profile="${XDG_STATE_HOME:-$HOME/.local/state}/recall/profile"
 bin="$HOME/.local/bin"
+tmux_dir="$HOME/.local/lib/recall"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 extension="gnome-shell/extensions/recall-focus@recall.local"
 extension_dir="${XDG_DATA_HOME:-$HOME/.local/share}/$extension"
@@ -31,6 +32,14 @@ install)
         command -v "$tool" >/dev/null || fail "$tool is required"
     done
 
+    tmux_bin=$(command -v tmux) || fail "Install tmux before installing Recall"
+    # A shell inside a Recall-managed server can inherit the private link.
+    if [[ $tmux_bin == "$tmux_dir/tmux" ]]; then
+        tmux_bin=$(readlink "$tmux_bin") || fail "Cannot read $tmux_bin"
+    fi
+    [[ $tmux_bin == /* && -f $tmux_bin && -x $tmux_bin ]] ||
+        fail "Expected an absolute path to a tmux executable, got $tmux_bin"
+
     [[ -n ${RECALL_PACKAGE:-} ]] || fail "Missing Recall package"
     for program in recall recall-daemon recall-hotkey; do
         [[ -x $RECALL_PACKAGE/bin/$program ]] || fail "Missing executable: $program"
@@ -38,7 +47,7 @@ install)
 
     systemctl --user show-environment >/dev/null || fail "No systemd user session"
 
-    mkdir --parents "${profile%/*}" "$units" "$bin" "$extension_dir" ||
+    mkdir --parents "${profile%/*}" "$units" "$bin" "$tmux_dir" "$extension_dir" ||
         fail "Cannot create Recall directories"
 
     # File capabilities must be applied to a private copy outside the Nix store.
@@ -50,6 +59,7 @@ install)
         fail "Cannot grant the hotkey access to the focused terminal"
 
     nix-env --profile "$profile" --set "$RECALL_PACKAGE" || fail "Cannot set Recall profile"
+    manage_link "$tmux_bin" "$tmux_dir/tmux"
     mv --force --no-target-directory "$staged" "$hotkey" || fail "Cannot replace $hotkey"
     trap - EXIT
     ;;
@@ -95,6 +105,11 @@ if [[ $RECALL_ACTION == install ]]; then
 else
     if cmp --silent "$profile/bin/recall-hotkey" "$hotkey"; then
         unlink "$hotkey" || fail "Cannot remove $hotkey"
+    fi
+
+    if [[ -L $tmux_dir/tmux ]]; then
+        unlink "$tmux_dir/tmux" || fail "Cannot remove the Recall tmux link"
+        rmdir --ignore-fail-on-non-empty "$tmux_dir" || fail "Cannot remove $tmux_dir"
     fi
 
     if [[ -d $extension_dir ]]; then

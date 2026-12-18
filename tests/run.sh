@@ -441,6 +441,20 @@ test_missing_config_fallback() {
   eventually "missing config did not fall back to default local host" \
     list_replaced "fallback-live" "[local-a]" "[ssh-c]" "alpha" "remote"
 
+  # The session exists in SQLite, but this client cannot reach its server.
+  say "unavailable server blocks restore"
+  TMUX_TMPDIR="$tmux_dir" expect -c '
+    set timeout 5
+    spawn recall select fallback-live
+    expect {
+      "restoring archived" { exit 1 }
+      "NoTmuxServer" {}
+      timeout { exit 1 }
+      eof { exit 1 }
+    }
+    if {[lindex [wait] 3] == 0} { exit 1 }
+  ' || fail "session lookup did not stop at the missing server"
+
   write_hosts_fixture drop-b
   eventually "recreated config did not restore configured hosts" \
     list_contains_all "[local-a] alpha" "[ssh-c] remote"
