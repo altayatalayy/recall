@@ -156,35 +156,19 @@ pub fn run(
         try db.clearRuntimeDetachSequences(&initial_db);
     }
 
-    var watcher = try ConfigWatcher.init(alloc, io, cfg_path);
-    defer watcher.deinit();
+    var watcher = try ConfigWatcher.init(io, cfg_path);
 
     var supervisor = HostSupervisor.init(alloc, io, db_path);
     defer supervisor.deinit();
 
-    while (true) {
+    while (true) : (try watcher.waitReload()) {
         var hosts = hosts_cfg.load(alloc, io, cfg_path, mux_dir) catch |err| {
-            log.err("daemon: load hosts failed: {}; keeping current hosts", .{err});
-            watcher.waitReload() catch return;
+            log.err("daemon: cannot load {s}: {}; keeping current hosts", .{ cfg_path, err });
             continue;
         };
         defer hosts.deinit();
 
         log.info("daemon: applying hosts config ({d} host(s))", .{hosts.count()});
-        try supervisor.apply(&hosts);
-        break;
-    }
-
-    while (true) {
-        watcher.waitReload() catch return;
-
-        var hosts = hosts_cfg.load(alloc, io, cfg_path, mux_dir) catch |err| {
-            log.err("daemon: reload hosts failed: {}; keeping current hosts", .{err});
-            continue;
-        };
-        defer hosts.deinit();
-
-        log.info("daemon: hosts config changed, applying ({d} host(s))", .{hosts.count()});
         try supervisor.apply(&hosts);
     }
 }

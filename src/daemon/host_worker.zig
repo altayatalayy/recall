@@ -111,7 +111,8 @@ pub fn hostLoop(
 }
 
 pub fn markOffline(database: *sqlite.Db, host: []const u8, io: std.Io) void {
-    db.setHostOnline(database, host, false, std.Io.Timestamp.now(io, .real).toSeconds()) catch {};
+    db.setHostOnline(database, host, false, std.Io.Timestamp.now(io, .real).toSeconds()) catch |err|
+        log.warn("daemon[{s}]: cannot mark host offline: {}", .{ host, err });
 }
 
 const testutil = recall.tmux_testutil;

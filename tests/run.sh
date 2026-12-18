@@ -374,7 +374,7 @@ test_invalid_reload_keeps_daemon_state() {
   eventually "daemon did not mirror local-b before invalid reload" \
     list_contains_all "[local-b] beta"
   write_hosts <<<'{"id": "broken"'
-  eventually "invalid host config was not logged" log_contains "daemon: reload hosts failed"
+  eventually "invalid host config was not logged" log_contains "daemon: cannot load $cfg_path"
   eventually "invalid reload dropped local-b state" db_session_count_is local-b beta 1
 
   start_named_tmux recall-e2e-a invalid-reload-live
