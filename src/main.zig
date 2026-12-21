@@ -230,11 +230,7 @@ fn jumpTo(
     }
 
     const live = tmux.client.hasSession(alloc, io, host, name) catch |err| {
-        switch (err) {
-            error.NoTmuxServer => log.err("no tmux server on {s}. Check recall-daemon", .{host.alias}),
-            error.TmuxConnectionFailed => log.err("check that the tmux client and server versions match on {s}", .{host.alias}),
-            else => {},
-        }
+        if (err == error.NoTmuxServer) log.err("no tmux server on {s}. Check recall-daemon", .{host.alias});
         return err;
     };
     if (live) {

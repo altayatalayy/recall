@@ -485,6 +485,7 @@ pub fn hasSession(
         if (err != error.NoTmuxServer) {
             log.warn("cannot list sessions on {s} ({any}): {s}", .{ transport.alias, res.term, message });
         }
+        if (err == error.TmuxConnectionFailed) logClientVersion(alloc, io, transport);
         return err;
     }
 
@@ -493,6 +494,22 @@ pub fn hasSession(
         if (std.mem.eql(u8, session, name)) return true;
     }
     return false;
+}
+
+/// A client cannot talk to a server of another tmux version. Name the client so the
+/// user can compare it with the running server.
+fn logClientVersion(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) void {
+    const tmux = transport.tmux orelse "tmux";
+    var cmd = transport.build(alloc, &.{"-V"}, false) catch return;
+    defer cmd.deinit(alloc);
+    var res = proc.capture(alloc, io, cmd.argv) catch return;
+    defer res.deinit(alloc);
+    const version = if (res.exit_code == 0) std.mem.trimEnd(u8, res.stdout, "\r\n") else "unknown version";
+    log.err(
+        "{s} ({s}) cannot connect to the tmux server on {s}. Run the server's tmux version " ++
+            "or set \"tmux\" for this host in hosts.json",
+        .{ tmux, version, transport.alias },
+    );
 }
 
 fn sessionQueryError(message: []const u8) error{ NoTmuxServer, TmuxConnectionFailed, CommandFailed } {

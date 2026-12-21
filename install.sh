@@ -7,8 +7,8 @@ fail() {
 
 profile="${XDG_STATE_HOME:-$HOME/.local/state}/recall/profile"
 bin="$HOME/.local/bin"
-tmux_dir="$HOME/.local/lib/recall"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+hosts="${XDG_CONFIG_HOME:-$HOME/.config}/recall/hosts.json"
 extension="gnome-shell/extensions/recall-focus@recall.local"
 extension_dir="${XDG_DATA_HOME:-$HOME/.local/share}/$extension"
 hotkey="$bin/recall-hotkey"
@@ -28,26 +28,41 @@ command -v systemctl >/dev/null || fail "systemctl is required"
 
 case ${RECALL_ACTION:-} in
 install)
-    for tool in nix-env sudo setcap; do
+    for tool in nix-env sudo setcap tmux; do
         command -v "$tool" >/dev/null || fail "$tool is required"
     done
-
-    tmux_bin=$(command -v tmux) || fail "Install tmux before installing Recall"
-    # A shell inside a Recall-managed server can inherit the private link.
-    if [[ $tmux_bin == "$tmux_dir/tmux" ]]; then
-        tmux_bin=$(readlink "$tmux_bin") || fail "Cannot read $tmux_bin"
-    fi
-    [[ $tmux_bin == /* && -f $tmux_bin && -x $tmux_bin ]] ||
-        fail "Expected an absolute path to a tmux executable, got $tmux_bin"
 
     [[ -n ${RECALL_PACKAGE:-} ]] || fail "Missing Recall package"
     for program in recall recall-daemon recall-hotkey; do
         [[ -x $RECALL_PACKAGE/bin/$program ]] || fail "Missing executable: $program"
     done
 
-    systemctl --user show-environment >/dev/null || fail "No systemd user session"
+    session=$(systemctl --user show-environment) || fail "No systemd user session"
+    session_path=$(sed --quiet 's/^PATH=//p' <<<"$session")
 
-    mkdir --parents "${profile%/*}" "$units" "$bin" "$tmux_dir" "$extension_dir" ||
+    # Without hosts.json, Recall manages one local host that runs tmux from PATH.
+    local_tmux=(tmux)
+    if [[ -f $hosts ]]; then
+        listing=$(jq --raw-output '.[] | select(.kind == "local") | .tmux // "tmux"' "$hosts") ||
+            fail "Cannot read $hosts"
+        local_tmux=()
+        [[ -z $listing ]] || mapfile -t local_tmux <<<"$listing"
+    fi
+
+    # A tmux client cannot talk to a server of another version. The daemon runs each local
+    # host's tmux from the session PATH unless hosts.json sets its path.
+    shell_version=$(tmux -V) || fail "Cannot run $(command -v tmux)"
+    for path in "${local_tmux[@]}"; do
+        if [[ $path == tmux ]]; then
+            path=$(PATH=$session_path command -v tmux) ||
+                fail "Add tmux to the PATH of your systemd user session or set its path in $hosts"
+        fi
+        version=$("$path" -V) || fail "Cannot run $path"
+        [[ $version == "$shell_version" ]] ||
+            fail "Your shell runs $shell_version, but Recall runs $version from $path. Use one tmux."
+    done
+
+    mkdir --parents "${profile%/*}" "$units" "$bin" "$extension_dir" ||
         fail "Cannot create Recall directories"
 
     # File capabilities must be applied to a private copy outside the Nix store.
@@ -59,7 +74,6 @@ install)
         fail "Cannot grant the hotkey access to the focused terminal"
 
     nix-env --profile "$profile" --set "$RECALL_PACKAGE" || fail "Cannot set Recall profile"
-    manage_link "$tmux_bin" "$tmux_dir/tmux"
     mv --force --no-target-directory "$staged" "$hotkey" || fail "Cannot replace $hotkey"
     trap - EXIT
     ;;
@@ -105,11 +119,6 @@ if [[ $RECALL_ACTION == install ]]; then
 else
     if cmp --silent "$profile/bin/recall-hotkey" "$hotkey"; then
         unlink "$hotkey" || fail "Cannot remove $hotkey"
-    fi
-
-    if [[ -L $tmux_dir/tmux ]]; then
-        unlink "$tmux_dir/tmux" || fail "Cannot remove the Recall tmux link"
-        rmdir --ignore-fail-on-non-empty "$tmux_dir" || fail "Cannot remove $tmux_dir"
     fi
 
     if [[ -d $extension_dir ]]; then

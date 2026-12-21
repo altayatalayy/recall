@@ -14,6 +14,8 @@
 //!   ]
 //! `server_opts` (array of strings, tmux server flags such as `-L sock`) is
 //! optional for every kind; `ssh_opts` is optional and only used for `ssh`.
+//! `tmux` (absolute path on the host) is optional for every kind; without it the
+//! host runs `tmux` from PATH.
 //! `ssh` hosts may also set `password` to authenticate via `sshpass` (which must
 //! be on PATH) instead of keys.
 const std = @import("std");
@@ -59,6 +61,7 @@ const Spec = struct {
     alias: ?[]const u8 = null,
     kind: ?[]const u8 = null,
     target: []const u8 = "",
+    tmux: ?[]const u8 = null,
     server_opts: []const []const u8 = &.{},
     ssh_opts: []const []const u8 = &.{},
     password: ?[]const u8 = null,
@@ -72,7 +75,15 @@ const LayerSpec = struct {
     password: ?[]const u8 = null,
 };
 
-pub const LoadError = error{ UnknownHostKind, MissingId, MissingAlias, DuplicateId, MissingTransport, MixedTransportConfig } ||
+pub const LoadError = error{
+    UnknownHostKind,
+    MissingId,
+    MissingAlias,
+    DuplicateId,
+    MissingTransport,
+    MixedTransportConfig,
+    RelativeTmuxPath,
+} ||
     std.json.ParseError(std.json.Scanner) ||
     std.Io.Dir.ReadFileAllocError ||
     std.mem.Allocator.Error;
@@ -137,6 +148,14 @@ fn transportFromSpec(alloc: std.mem.Allocator, spec: Spec, mux_dir: ?[]const u8)
     const alias = try alloc.dupe(u8, alias_src);
     errdefer alloc.free(alias);
 
+    // A remote shell receives the path quoted, so `~` would not expand, and a relative
+    // path would depend on the working directory.
+    const tmux = if (spec.tmux) |path| blk: {
+        if (!std.fs.path.isAbsolutePosix(path)) return error.RelativeTmuxPath;
+        break :blk try alloc.dupe(u8, path);
+    } else null;
+    errdefer if (tmux) |path| alloc.free(path);
+
     const server_opts = try dupeOpts(alloc, spec.server_opts);
     errdefer freeOpts(alloc, server_opts);
 
@@ -148,12 +167,12 @@ fn transportFromSpec(alloc: std.mem.Allocator, spec: Spec, mux_dir: ?[]const u8)
             for (parsed_layers) |layer| layer.deinit(alloc);
             alloc.free(parsed_layers);
         }
-        return .{ .id = id, .alias = alias, .conn = .{ .layered = .{ .layers = parsed_layers, .server_opts = server_opts } } };
+        return .{ .id = id, .alias = alias, .tmux = tmux, .conn = .{ .layered = .{ .layers = parsed_layers, .server_opts = server_opts } } };
     }
 
     const kind = spec.kind orelse return error.MissingTransport;
     if (std.mem.eql(u8, kind, "local")) {
-        return .{ .id = id, .alias = alias, .conn = .{ .local = .{ .server_opts = server_opts } } };
+        return .{ .id = id, .alias = alias, .tmux = tmux, .conn = .{ .local = .{ .server_opts = server_opts } } };
     } else if (std.mem.eql(u8, kind, "ssh")) {
         var ssh = try sshFromSpec(alloc, .{
             .kind = "ssh",
@@ -163,11 +182,11 @@ fn transportFromSpec(alloc: std.mem.Allocator, spec: Spec, mux_dir: ?[]const u8)
         }, mux_dir);
         errdefer ssh.deinit(alloc);
         ssh.server_opts = server_opts;
-        return .{ .id = id, .alias = alias, .conn = .{ .ssh = ssh } };
+        return .{ .id = id, .alias = alias, .tmux = tmux, .conn = .{ .ssh = ssh } };
     } else if (std.mem.eql(u8, kind, "docker")) {
         const target = try alloc.dupe(u8, spec.target);
         errdefer alloc.free(target);
-        return .{ .id = id, .alias = alias, .conn = .{ .docker = .{ .target = target, .server_opts = server_opts } } };
+        return .{ .id = id, .alias = alias, .tmux = tmux, .conn = .{ .docker = .{ .target = target, .server_opts = server_opts } } };
     }
     return error.UnknownHostKind;
 }
@@ -330,6 +349,24 @@ test "layered hosts must not mix flat kind and layers" {
     try std.testing.expectError(error.MissingTransport, parse(alloc,
         \\[ { "id": "bad", "layers": [] } ]
     , null));
+}
+
+test "a host can name its tmux executable by absolute path" {
+    const alloc = std.testing.allocator;
+    var hosts = try parse(alloc,
+        \\[ { "id": "devbox", "kind": "ssh", "target": "me@devbox", "tmux": "/opt/tmux/bin/tmux" } ]
+    , null);
+    defer hosts.deinit();
+    const devbox = hosts.get("devbox") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/opt/tmux/bin/tmux", devbox.tmux.?);
+
+    for ([_][]const u8{ "tmux", "~/bin/tmux", "" }) |path| {
+        const json = try std.fmt.allocPrint(alloc,
+            \\[ {{ "id": "local", "kind": "local", "tmux": "{s}" }} ]
+        , .{path});
+        defer alloc.free(json);
+        try std.testing.expectError(error.RelativeTmuxPath, parse(alloc, json, null));
+    }
 }
 
 test "host entries reject unknown fields and require an ID" {

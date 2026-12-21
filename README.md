@@ -6,9 +6,8 @@ restore an archived one.
 
 ## Build and install
 
-Install tmux and check that `command -v tmux` points to the client you use.
-On x86-64 Linux with Nix flakes, a systemd user session and `sudo`, run this
-from the repository root outside the development shell.
+Install tmux first. On x86-64 Linux with Nix flakes, a systemd user session and
+`sudo`, run this from the repository root outside the development shell.
 
 ```sh
 nix run .#install
@@ -20,9 +19,12 @@ helper. On GNOME, the installer uses `gjs` to enable **Recall Focus**. Sign out 
 back in to load the extension. If `gjs` is missing, enable Recall Focus
 manually in GNOME Extensions.
 
-The installer links `~/.local/lib/recall/tmux` to the executable on your PATH.
-The CLI and daemon use that link even when systemd has a different PATH. Upgrades
-at the same path work automatically. If the path changes, rerun the installer.
+Recall runs the first `tmux` on PATH unless a host sets its `tmux` path. The
+daemon uses the PATH of your systemd user session, so set it in
+`~/.config/environment.d/` if needed. The installer stops if the daemon would run
+a different tmux version than your shell for a local host. If no tmux server is
+running, the daemon starts one, and the server keeps the daemon's environment. To
+control that environment, start tmux through systemd.
 
 If a connection fails after a tmux upgrade, check the running server’s version.
 An older server may need its original client until you can safely end its sessions.
@@ -44,7 +46,8 @@ can find saved sessions. Change `alias` to rename a host in the picker.
     "kind": "ssh",
     "target": "me@devbox",
     "ssh_opts": ["-p", "22"],
-    "server_opts": ["-L", "recall"]
+    "server_opts": ["-L", "recall"],
+    "tmux": "/home/me/.nix-profile/bin/tmux"
   },
   {
     "id": "ctr-on-devbox",
@@ -60,6 +63,11 @@ can find saved sessions. Change `alias` to rename a host in the picker.
 Use `ssh_opts` for SSH flags and `server_opts` for tmux flags such as a dedicated
 socket. List `layers` from local to remote. The last example runs Docker over SSH.
 Remote hosts need tmux, but only the local machine runs the Recall daemon.
+
+Set `tmux` to an absolute path when the host's non-interactive shell cannot find
+tmux on PATH. Use a path that follows upgrades, such as a profile link, rather
+than a versioned store path. Recall cannot reach a server through a client of
+another tmux version.
 
 ## Azure DevOps
 

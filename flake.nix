@@ -24,8 +24,17 @@
           bashOptions = [ ];
           runtimeInputs = [
             pkgs.coreutils
-            (if action == "install" then pkgs.libcap else pkgs.diffutils)
-          ];
+          ]
+          ++ (
+            if action == "install" then
+              [
+                pkgs.gnused
+                pkgs.jq
+                pkgs.libcap
+              ]
+            else
+              [ pkgs.diffutils ]
+          );
 
           runtimeEnv = {
             RECALL_ACTION = action;

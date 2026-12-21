@@ -23,6 +23,8 @@ pub const Transport = struct {
     id: []const u8 = "local",
     /// User-facing label in list/picker output.
     alias: []const u8 = "local",
+    /// Absolute path of the tmux executable on the host, or null to run `tmux` from PATH.
+    tmux: ?[]const u8 = null,
     conn: Conn = .{ .local = .{} },
 
     pub const Conn = union(enum) {
@@ -48,6 +50,7 @@ pub const Transport = struct {
     pub fn deinit(self: *Transport, alloc: std.mem.Allocator) void {
         alloc.free(self.id);
         alloc.free(self.alias);
+        if (self.tmux) |path| alloc.free(path);
         switch (self.conn) {
             .local => |l| freeOpts(alloc, l.server_opts),
             .ssh => |s| {
@@ -72,6 +75,7 @@ pub const Transport = struct {
 
     pub fn eqlRuntime(a: *const Transport, b: *const Transport) bool {
         if (!std.mem.eql(u8, a.id, b.id)) return false;
+        if (!optStringEql(a.tmux, b.tmux)) return false;
         if (a.kind() != b.kind()) return false;
         return switch (a.conn) {
             .local => |al| optsEql(al.server_opts, b.conn.local.server_opts),
@@ -94,7 +98,7 @@ pub const Transport = struct {
         tail: []const []const u8,
         tty: bool,
     ) !Cmd {
-        var argv = try buildTmux(alloc, connServerOpts(self.conn), tail);
+        var argv = try buildTmux(alloc, self.tmux orelse "tmux", connServerOpts(self.conn), tail);
         errdefer freeArgv(alloc, argv);
 
         switch (self.conn) {
@@ -186,11 +190,16 @@ fn connServerOpts(conn: Transport.Conn) []const []const u8 {
     };
 }
 
-fn buildTmux(alloc: std.mem.Allocator, server_opts: []const []const u8, tail: []const []const u8) ![]const []const u8 {
+fn buildTmux(
+    alloc: std.mem.Allocator,
+    tmux: []const u8,
+    server_opts: []const []const u8,
+    tail: []const []const u8,
+) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer freeArgList(alloc, &out);
     try out.ensureTotalCapacity(alloc, 1 + server_opts.len + tail.len);
-    try appendDupe(alloc, &out, "tmux");
+    try appendDupe(alloc, &out, tmux);
     for (server_opts) |opt| try appendDupe(alloc, &out, opt);
     for (tail) |arg| try appendDupe(alloc, &out, arg);
     return out.toOwnedSlice(alloc);
@@ -371,9 +380,35 @@ test "eqlRuntime ignores alias but compares runtime fields" {
     const a: Transport = .{ .id = "host", .alias = "one", .conn = .{ .local = .{ .server_opts = &opts_a } } };
     const alias_changed: Transport = .{ .id = "host", .alias = "two", .conn = .{ .local = .{ .server_opts = &opts_a } } };
     const runtime_changed: Transport = .{ .id = "host", .alias = "one", .conn = .{ .local = .{ .server_opts = &opts_b } } };
+    const tmux_changed: Transport = .{
+        .id = "host",
+        .alias = "one",
+        .tmux = "/opt/tmux/bin/tmux",
+        .conn = .{ .local = .{ .server_opts = &opts_a } },
+    };
 
     try std.testing.expect(a.eqlRuntime(&alias_changed));
     try std.testing.expect(!a.eqlRuntime(&runtime_changed));
+    try std.testing.expect(!a.eqlRuntime(&tmux_changed));
+}
+
+test "a configured tmux path replaces tmux for local and remote hosts" {
+    const alloc = std.testing.allocator;
+    const local: Transport = .{ .tmux = "/opt/tmux/bin/tmux", .conn = .{ .local = .{} } };
+    var local_cmd = try local.build(alloc, &.{"list-sessions"}, false);
+    defer local_cmd.deinit(alloc);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "/opt/tmux/bin/tmux", "list-sessions" }),
+        local_cmd.argv,
+    );
+
+    const ssh: Transport = .{ .tmux = "/opt/tmux/bin/tmux", .conn = .{ .ssh = .{ .target = "h" } } };
+    var ssh_cmd = try ssh.build(alloc, &.{"list-sessions"}, false);
+    defer ssh_cmd.deinit(alloc);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "ssh", "h", "LC_ALL=C.UTF-8", "'/opt/tmux/bin/tmux'", "'list-sessions'" }),
+        ssh_cmd.argv,
+    );
 }
 
 test "eqlRuntime compares layered transport order and targets" {
