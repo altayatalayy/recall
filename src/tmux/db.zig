@@ -73,23 +73,48 @@ pub fn ensureSchema(db: *sqlite.Db) !void {
     ;
     try db.execMulti(schema, .{});
 
-    const column =
-        \\SELECT 1 FROM pragma_table_info('windows') WHERE name = 'automatic_rename'
-    ;
-    if (try db.one(u32, column, .{}, .{}) != null) return;
+    if (try hasAddedColumns(db)) return;
 
-    // Another connection may have migrated while we waited for the write lock.
     try db.exec("BEGIN IMMEDIATE", .{}, .{});
     errdefer db.exec("ROLLBACK", .{}, .{}) catch |err|
         std.log.err("schema rollback failed: {}", .{err});
-    if (try db.one(u32, column, .{}, .{}) == null) {
-        // Older snapshots cannot distinguish custom names. Preserve them all.
+    // Another connection may have migrated while we waited for the write lock.
+    inline for (added_columns) |column| if (!try hasColumn(db, column)) {
         try db.exec(
-            \\ALTER TABLE windows ADD COLUMN automatic_rename INTEGER NOT NULL
-            \\    DEFAULT 0 CHECK (automatic_rename IN (0, 1))
-        , .{}, .{});
-    }
+            "ALTER TABLE " ++ column.table ++ " ADD COLUMN " ++ column.name ++ " " ++ column.definition,
+            .{},
+            .{},
+        );
+    };
     try db.exec("COMMIT", .{}, .{});
+}
+
+const Column = struct {
+    table: []const u8,
+    name: []const u8,
+    definition: []const u8,
+};
+
+/// Columns missing from databases that older versions created.
+const added_columns = [_]Column{
+    // Older snapshots cannot distinguish custom names. Preserve them all.
+    .{
+        .table = "windows",
+        .name = "automatic_rename",
+        .definition = "INTEGER NOT NULL DEFAULT 0 CHECK (automatic_rename IN (0, 1))",
+    },
+    .{ .table = "sessions", .name = "directory", .definition = "TEXT" },
+};
+
+fn hasColumn(db: *sqlite.Db, comptime column: Column) !bool {
+    const query = "SELECT 1 FROM pragma_table_info('" ++ column.table ++ "') WHERE name = '" ++
+        column.name ++ "'";
+    return try db.one(u32, query, .{}, .{}) != null;
+}
+
+fn hasAddedColumns(db: *sqlite.Db) !bool {
+    inline for (added_columns) |column| if (!try hasColumn(db, column)) return false;
+    return true;
 }
 
 pub const RuntimeDetachSequence = struct {
@@ -169,10 +194,14 @@ pub fn upsertSession(
     // Deleting the session cascades to its windows and panes.
     try deleteSession(db, host, name);
     try db.exec(
-        "INSERT INTO sessions(host, session_name, active_window_index) VALUES(?, ?, ?)",
-        .{},
-        .{ host, name, session.active_window_index },
-    );
+        \\INSERT INTO sessions(host, session_name, active_window_index, directory)
+        \\VALUES(?, ?, ?, ?)
+    , .{}, .{
+        host,
+        name,
+        session.active_window_index,
+        @as(?[]const u8, session.directory),
+    });
 
     var insert_window = try db.prepare(
         \\INSERT INTO windows(host, session_name, window_index, window_name, window_layout,
@@ -239,15 +268,17 @@ pub fn loadSession(
     host: []const u8,
     name: []const u8,
 ) !?model.Session {
-    const active = try db.one(
-        u32,
-        "SELECT active_window_index FROM sessions WHERE host = ? AND session_name = ?",
-        .{},
-        .{ host, name },
-    ) orelse return null;
+    const row = try db.oneAlloc(struct {
+        active_window_index: u32,
+        directory: ?[]u8,
+    }, alloc,
+        \\SELECT active_window_index, directory
+        \\FROM sessions WHERE host = ? AND session_name = ?
+    , .{}, .{ host, name }) orelse return null;
     var session = model.Session{
         .windows = .init(alloc),
-        .active_window_index = active,
+        .active_window_index = row.active_window_index,
+        .directory = row.directory,
     };
     errdefer session.deinit(alloc);
 
@@ -266,15 +297,15 @@ pub fn loadSession(
         active_pane: u32,
         automatic_rename: bool,
     }, .{ host, name });
-    while (try window_rows.nextAlloc(alloc, .{})) |row| {
-        errdefer alloc.free(row.name);
-        errdefer alloc.free(row.layout);
-        try session.windows.put(row.index, .{
-            .name = row.name,
-            .automatic_rename = row.automatic_rename,
-            .layout = row.layout,
-            .is_zoomed = row.zoomed,
-            .active_pane_index = row.active_pane,
+    while (try window_rows.nextAlloc(alloc, .{})) |window| {
+        errdefer alloc.free(window.name);
+        errdefer alloc.free(window.layout);
+        try session.windows.put(window.index, .{
+            .name = window.name,
+            .automatic_rename = window.automatic_rename,
+            .layout = window.layout,
+            .is_zoomed = window.zoomed,
+            .active_pane_index = window.active_pane,
             .panes = .init(alloc),
         });
     }
@@ -290,10 +321,10 @@ pub fn loadSession(
         index: u32,
         cwd: []u8,
     }, .{ host, name });
-    while (try pane_rows.nextAlloc(alloc, .{})) |row| {
-        errdefer alloc.free(row.cwd);
-        const window = session.windows.getPtr(row.window) orelse return error.BadDbData;
-        try window.panes.put(row.index, .{ .cwd = row.cwd });
+    while (try pane_rows.nextAlloc(alloc, .{})) |pane| {
+        errdefer alloc.free(pane.cwd);
+        const window = session.windows.getPtr(pane.window) orelse return error.BadDbData;
+        try window.panes.put(pane.index, .{ .cwd = pane.cwd });
     }
 
     return session;
@@ -365,6 +396,7 @@ test "upsertSession roundtrips via loadSession" {
 
     var session = try oneWindowSession(alloc);
     defer session.deinit(alloc);
+    session.directory = try alloc.dupe(u8, "/srv");
     try upsertSession(db, "local", "s1", &session);
 
     var loaded = (try loadSession(alloc, db, "local", "s1")) orelse return error.TestUnexpectedResult;
@@ -372,7 +404,7 @@ test "upsertSession roundtrips via loadSession" {
     try std.testing.expect(model.Session.eql(&session, &loaded));
 }
 
-test "schema upgrade preserves names in old snapshots" {
+test "schema upgrade preserves old snapshots" {
     const alloc = std.testing.allocator;
     var db = try sql.openState(":memory:");
     defer db.deinit();
@@ -380,11 +412,13 @@ test "schema upgrade preserves names in old snapshots" {
     defer session.deinit(alloc);
     try upsertSession(&db, "local", "work", &session);
     try db.exec("ALTER TABLE windows DROP COLUMN automatic_rename", .{}, .{});
+    try db.exec("ALTER TABLE sessions DROP COLUMN directory", .{}, .{});
 
     try ensureSchema(&db);
     try ensureSchema(&db);
     var loaded = (try loadSession(alloc, &db, "local", "work")).?;
     defer loaded.deinit(alloc);
+    try std.testing.expectEqual(null, loaded.directory);
     const window = loaded.windows.get(0).?;
     try std.testing.expect(!window.automatic_rename);
     try std.testing.expectEqualStrings("edit", window.name);

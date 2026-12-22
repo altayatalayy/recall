@@ -47,15 +47,21 @@ pub const Window = struct {
 pub const Session = struct {
     windows: std.AutoHashMap(u32, Window),
     active_window_index: u32,
+    /// Where tmux opens new windows. Null in archives saved before Recall recorded it.
+    directory: ?[]u8 = null,
 
     pub fn deinit(self: *Session, alloc: std.mem.Allocator) void {
         var it = self.windows.valueIterator();
         while (it.next()) |w| w.deinit(alloc);
         self.windows.deinit();
+        if (self.directory) |path| alloc.free(path);
     }
 
     pub fn eql(a: *const Session, b: *const Session) bool {
         if (a.active_window_index != b.active_window_index) return false;
+        if (a.directory == null or b.directory == null) {
+            if (a.directory != null or b.directory != null) return false;
+        } else if (!std.mem.eql(u8, a.directory.?, b.directory.?)) return false;
         if (a.windows.count() != b.windows.count()) return false;
 
         var it = a.windows.iterator();

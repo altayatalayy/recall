@@ -69,6 +69,7 @@ const TmuxData = struct {
     fn initOrNull(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?TmuxData {
         // tmux reuses session IDs when a new server takes over the socket.
         const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t#{prefix}\t" ++
+            "#{session_path}\t" ++
             "#{window_index}\t#{window_name}\t#{automatic-rename}\t#{?window_active,1,0}\t" ++
             "#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t" ++
             "#{?pane_active,1,0}\t#{pane_current_path}";
@@ -308,12 +309,19 @@ fn getOrCreateSession(
     alloc: std.mem.Allocator,
     state: *model.TmuxState,
     session_name: []const u8,
+    directory: []const u8,
 ) !*model.Session {
     if (state.sessions.getPtr(session_name)) |session| return session;
 
     const owned_name = try alloc.dupe(u8, session_name);
     errdefer alloc.free(owned_name);
-    try state.sessions.put(owned_name, .{ .windows = .init(alloc), .active_window_index = 0 });
+    const owned_directory = try alloc.dupe(u8, directory);
+    errdefer alloc.free(owned_directory);
+    try state.sessions.put(owned_name, .{
+        .windows = .init(alloc),
+        .active_window_index = 0,
+        .directory = owned_directory,
+    });
     return state.sessions.getPtr(owned_name).?;
 }
 
@@ -369,6 +377,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         const session_name = it.next() orelse return error.BadTmuxOutput;
         if (session_id.len == 0 or session_name.len == 0) continue;
         const prefix = it.next() orelse return error.BadTmuxOutput;
+        const directory = it.next() orelse return error.BadTmuxOutput;
         const window_index = try std.fmt.parseUnsigned(u32, it.next() orelse return error.BadTmuxOutput, 10);
         const window_name = it.next() orelse return error.BadTmuxOutput;
         const automatic_rename = try parseBool01(it.next() orelse return error.BadTmuxOutput);
@@ -390,7 +399,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
             try live.put(id, .{ .name = name, .prefix = owned_prefix });
         }
 
-        const session = try getOrCreateSession(alloc, &state, session_name);
+        const session = try getOrCreateSession(alloc, &state, session_name, directory);
         if (window_active) session.active_window_index = window_index;
 
         const window = try getOrCreateWindow(
@@ -593,13 +602,17 @@ fn firstIndex(map: anytype) !u32 {
     return first;
 }
 
-fn startDirectory(alloc: std.mem.Allocator, window: *const model.Window, index: u32) ![]u8 {
-    const pane = window.panes.getPtr(index) orelse return error.MissingPane;
-    // tmux expands -c as a format string even when passed as a single argument.
-    return std.mem.replaceOwned(u8, alloc, pane.cwd, "#", "##");
+/// tmux expands -c as a format string even when passed as a single argument.
+fn literal(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, alloc, text, "#", "##");
 }
 
-/// Recreate a session (windows, panes, layout, zoom, and each pane's cwd).
+fn startDirectory(alloc: std.mem.Allocator, window: *const model.Window, index: u32) ![]u8 {
+    const pane = window.panes.getPtr(index) orelse return error.MissingPane;
+    return literal(alloc, pane.cwd);
+}
+
+/// Recreate a session (base directory, windows, panes, layout, zoom, and each pane's cwd).
 /// The caller must ensure the session does not already exist.
 pub fn restoreSession(
     alloc: std.mem.Allocator,
@@ -612,13 +625,15 @@ pub fn restoreSession(
     const initial = session.windows.getPtr(first).?;
     const cwd = try startDirectory(alloc, initial, try firstIndex(&initial.panes));
     defer alloc.free(cwd);
+    const base_directory = if (session.directory) |path| try literal(alloc, path) else null;
+    defer if (base_directory) |path| alloc.free(path);
     var cmd = try transport.build(alloc, &.{
         "new-session",
         "-d",
         "-s",
         name,
         "-c",
-        cwd,
+        base_directory orelse cwd,
         "-e",
         restore_marker ++ "=1",
         "-P",
@@ -643,6 +658,13 @@ pub fn restoreSession(
         defer alloc.free(target);
         try runTail(alloc, io, transport, &.{ "move-window", "-s", source, "-t", target });
     }
+
+    // new-session starts the first pane in the session's base directory.
+    if (base_directory) |path| if (!std.mem.eql(u8, path, cwd)) {
+        const target = try exactWindowTarget(alloc, name, first);
+        defer alloc.free(target);
+        try runTail(alloc, io, transport, &.{ "respawn-pane", "-k", "-t", target, "-c", cwd });
+    };
 
     var win_it = session.windows.iterator();
     while (win_it.next()) |entry| {
@@ -895,6 +917,29 @@ test "restoreSession starts each pane in its saved directory without shell input
     var now = try getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
+}
+
+test "restoreSession keeps a base directory that differs from the first pane" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "work", "-c", "/usr" });
+    try server.run(&.{ "respawn-pane", "-k", "-t", "=work:0", "-c", "/tmp" });
+
+    var snapshot = try getSessions(alloc, io, &server.transport);
+    defer snapshot.deinit(alloc);
+    const session = snapshot.sessions.getPtr("work").?;
+    try std.testing.expectEqualStrings("/usr", session.directory.?);
+    try std.testing.expectEqualStrings("/tmp", session.windows.get(0).?.panes.get(0).?.cwd);
+
+    try server.run(&.{ "kill-session", "-t", "=work" });
+    try restoreSession(alloc, io, &server.transport, "work", session);
+    var restored = try getSessions(alloc, io, &server.transport);
+    defer restored.deinit(alloc);
+    try std.testing.expect(model.TmuxState.eql(&snapshot, &restored));
 }
 
 test "restoreSession preserves manual names and leaves automatic windows dynamic" {

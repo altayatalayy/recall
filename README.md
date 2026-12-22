@@ -8,7 +8,8 @@ Recall snapshots each host on connection and every 30 seconds thereafter. Change
 since the last snapshot can be lost, including sessions created and closed between
 polls. Closing a session keeps its most recent snapshot. Restoring it opens new
 shells in the saved directories and preserves manual window names. Automatically
-named windows follow the running command.
+named windows follow the running command. New windows open in the session's original
+directory.
 
 If a restore is interrupted, select the archive again. Recall discards the
 unfinished session and retries from the saved snapshot. It leaves attached
