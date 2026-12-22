@@ -43,10 +43,18 @@ pub const Server = struct {
         });
     }
 
+    /// tmux acknowledges kill-server before it exits, and a dying server rejects new clients.
     pub fn stop(self: *const Server) void {
         var cmd = self.transport.build(self.alloc, &.{"kill-server"}, false) catch return;
         defer cmd.deinit(self.alloc);
-        var res = proc.runStatus(self.alloc, self.io, cmd.argv) catch return;
-        res.deinit(self.alloc);
+        for (0..1000) |_| {
+            var res = proc.runStatus(self.alloc, self.io, cmd.argv) catch return;
+            defer res.deinit(self.alloc);
+            const gone = [_][]const u8{ "no server running", "error connecting" };
+            for (gone) |message| {
+                if (std.mem.startsWith(u8, res.stderr, message)) return;
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch return;
+        }
     }
 };
