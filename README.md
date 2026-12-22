@@ -2,7 +2,8 @@
 
 Recall saves tmux sessions in SQLite and restores their windows, panes, working
 directories and layouts. Use the fuzzy picker to attach to a live session or
-restore an archived one.
+restore an archived one. It lists live sessions first, then archived ones, each
+ordered by last use.
 
 Recall snapshots each host on connection and every 30 seconds thereafter. Changes
 since the last snapshot can be lost, including sessions created and closed between

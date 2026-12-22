@@ -104,6 +104,12 @@ const added_columns = [_]Column{
         .definition = "INTEGER NOT NULL DEFAULT 0 CHECK (automatic_rename IN (0, 1))",
     },
     .{ .table = "sessions", .name = "directory", .definition = "TEXT" },
+    .{ .table = "sessions", .name = "last_used", .definition = "INTEGER" },
+    .{
+        .table = "sessions",
+        .name = "live",
+        .definition = "INTEGER NOT NULL DEFAULT 0 CHECK (live IN (0, 1))",
+    },
 };
 
 fn hasColumn(db: *sqlite.Db, comptime column: Column) !bool {
@@ -194,13 +200,14 @@ pub fn upsertSession(
     // Deleting the session cascades to its windows and panes.
     try deleteSession(db, host, name);
     try db.exec(
-        \\INSERT INTO sessions(host, session_name, active_window_index, directory)
-        \\VALUES(?, ?, ?, ?)
+        \\INSERT INTO sessions(host, session_name, active_window_index, directory, last_used, live)
+        \\VALUES(?, ?, ?, ?, ?, 1)
     , .{}, .{
         host,
         name,
         session.active_window_index,
         @as(?[]const u8, session.directory),
+        session.last_used,
     });
 
     var insert_window = try db.prepare(
@@ -242,6 +249,20 @@ pub fn upsertSession(
 
 pub fn deleteSession(db: *sqlite.Db, host: []const u8, name: []const u8) !void {
     try db.exec("DELETE FROM sessions WHERE host = ? AND session_name = ?", .{}, .{ host, name });
+}
+
+/// Record a host's sessions as archived until a snapshot sees them again.
+pub fn archiveHostSessions(db: *sqlite.Db, host: []const u8) !void {
+    try db.exec("UPDATE sessions SET live = 0 WHERE host = ?", .{}, .{host});
+}
+
+/// Record an attach without waiting for the daemon's next snapshot.
+pub fn touchSession(db: *sqlite.Db, host: []const u8, name: []const u8, now: i64) !void {
+    try db.exec(
+        "UPDATE sessions SET live = 1, last_used = ? WHERE host = ? AND session_name = ?",
+        .{},
+        .{ now, host, name },
+    );
 }
 
 pub fn deleteHost(db: *sqlite.Db, host: []const u8) !void {
@@ -330,13 +351,28 @@ pub fn loadSession(
     return session;
 }
 
-pub fn listSessionNames(alloc: std.mem.Allocator, db: *sqlite.Db, host: []const u8) ![][]u8 {
+pub const SessionSummary = struct {
+    name: []u8,
+    last_used: ?i64,
+    live: bool,
+
+    pub fn deinit(self: SessionSummary, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+    }
+};
+
+pub fn freeSummaries(alloc: std.mem.Allocator, summaries: []SessionSummary) void {
+    for (summaries) |summary| summary.deinit(alloc);
+    alloc.free(summaries);
+}
+
+pub fn listSessions(alloc: std.mem.Allocator, db: *sqlite.Db, host: []const u8) ![]SessionSummary {
     var stmt = try db.prepare(
-        "SELECT session_name FROM sessions WHERE host = ? ORDER BY session_name",
+        \\SELECT session_name, last_used, live FROM sessions WHERE host = ? ORDER BY session_name
     );
     defer stmt.deinit();
 
-    return stmt.all([]u8, alloc, .{}, .{host});
+    return stmt.all(SessionSummary, alloc, .{}, .{host});
 }
 
 pub fn setActiveSession(db: *sqlite.Db, host: []const u8, name: []const u8) !void {
@@ -424,6 +460,27 @@ test "schema upgrade preserves old snapshots" {
     try std.testing.expectEqualStrings("edit", window.name);
 }
 
+test "listSessions reports live state and last use" {
+    const alloc = std.testing.allocator;
+    var db = try sql.openState(":memory:");
+    defer db.deinit();
+    var session = try oneWindowSession(alloc);
+    defer session.deinit(alloc);
+    try upsertSession(&db, "local", "closed", &session);
+    session.last_used = 50;
+    try upsertSession(&db, "local", "opened", &session);
+    try archiveHostSessions(&db, "local");
+    try touchSession(&db, "local", "opened", 60);
+
+    const list = try listSessions(alloc, &db, "local");
+    defer freeSummaries(alloc, list);
+    try std.testing.expectEqual(2, list.len);
+    try std.testing.expect(!list[0].live);
+    try std.testing.expectEqual(null, list[0].last_used);
+    try std.testing.expect(list[1].live);
+    try std.testing.expectEqual(60, list[1].last_used);
+}
+
 test "upsertSession of one session preserves the others (archived survive)" {
     const alloc = std.testing.allocator;
     var connection = try sql.openState(":memory:");
@@ -437,11 +494,8 @@ test "upsertSession of one session preserves the others (archived survive)" {
     try upsertSession(db, "local", "live", &session);
     try upsertSession(db, "local", "live", &session); // re-upserting "live" must not drop "archived"
 
-    const names = try listSessionNames(alloc, db, "local");
-    defer {
-        for (names) |n| alloc.free(n);
-        alloc.free(names);
-    }
+    const names = try listSessions(alloc, db, "local");
+    defer freeSummaries(alloc, names);
     try std.testing.expectEqual(@as(usize, 2), names.len);
 
     var archived = (try loadSession(alloc, db, "local", "archived")) orelse return error.TestUnexpectedResult;
@@ -512,11 +566,8 @@ test "sessions on different hosts are independent rows" {
     try upsertSession(db, "devbox", "work", &session);
 
     // Same name, two hosts → two distinct rows; each host lists exactly one.
-    const local_names = try listSessionNames(alloc, db, "local");
-    defer {
-        for (local_names) |n| alloc.free(n);
-        alloc.free(local_names);
-    }
+    const local_names = try listSessions(alloc, db, "local");
+    defer freeSummaries(alloc, local_names);
     try std.testing.expectEqual(@as(usize, 1), local_names.len);
 
     // Deleting "work" on local leaves devbox's "work" intact.

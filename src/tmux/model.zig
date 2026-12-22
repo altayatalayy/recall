@@ -49,6 +49,8 @@ pub const Session = struct {
     active_window_index: u32,
     /// Where tmux opens new windows. Null in archives saved before Recall recorded it.
     directory: ?[]u8 = null,
+    /// Unix time of the last activity, or null when unknown.
+    last_used: ?i64 = null,
 
     pub fn deinit(self: *Session, alloc: std.mem.Allocator) void {
         var it = self.windows.valueIterator();

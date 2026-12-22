@@ -69,7 +69,7 @@ const TmuxData = struct {
     fn initOrNull(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?TmuxData {
         // tmux reuses session IDs when a new server takes over the socket.
         const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t#{prefix}\t" ++
-            "#{session_path}\t" ++
+            "#{session_path}\t#{session_activity}\t" ++
             "#{window_index}\t#{window_name}\t#{automatic-rename}\t#{?window_active,1,0}\t" ++
             "#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t" ++
             "#{?pane_active,1,0}\t#{pane_current_path}";
@@ -310,6 +310,7 @@ fn getOrCreateSession(
     state: *model.TmuxState,
     session_name: []const u8,
     directory: []const u8,
+    last_used: i64,
 ) !*model.Session {
     if (state.sessions.getPtr(session_name)) |session| return session;
 
@@ -321,6 +322,7 @@ fn getOrCreateSession(
         .windows = .init(alloc),
         .active_window_index = 0,
         .directory = owned_directory,
+        .last_used = last_used,
     });
     return state.sessions.getPtr(owned_name).?;
 }
@@ -378,6 +380,8 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         if (session_id.len == 0 or session_name.len == 0) continue;
         const prefix = it.next() orelse return error.BadTmuxOutput;
         const directory = it.next() orelse return error.BadTmuxOutput;
+        const activity = it.next() orelse return error.BadTmuxOutput;
+        const last_used = try std.fmt.parseInt(i64, activity, 10);
         const window_index = try std.fmt.parseUnsigned(u32, it.next() orelse return error.BadTmuxOutput, 10);
         const window_name = it.next() orelse return error.BadTmuxOutput;
         const automatic_rename = try parseBool01(it.next() orelse return error.BadTmuxOutput);
@@ -399,7 +403,13 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
             try live.put(id, .{ .name = name, .prefix = owned_prefix });
         }
 
-        const session = try getOrCreateSession(alloc, &state, session_name, directory);
+        const session = try getOrCreateSession(
+            alloc,
+            &state,
+            session_name,
+            directory,
+            last_used,
+        );
         if (window_active) session.active_window_index = window_index;
 
         const window = try getOrCreateWindow(

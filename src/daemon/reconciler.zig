@@ -68,7 +68,10 @@ pub const Reconciler = struct {
         errdefer self.db.exec("ROLLBACK", .{}, .{}) catch |err|
             log.err("daemon[{s}]: snapshot rollback failed: {}", .{ host, err });
 
-        // Missing sessions are archives. Only a known ID changing name is a rename.
+        // Sessions missing from the snapshot are archives. The upserts below mark the rest live.
+        try db.archiveHostSessions(self.db, host);
+
+        // Only a known ID changing name is a rename.
         var sessions = snapshot.live.iterator();
         while (sessions.next()) |entry| {
             const previous = self.known.get(entry.key_ptr.*) orelse continue;
@@ -209,15 +212,13 @@ test "reconcile preserves sessions across a server restart" {
     try server.run(&.{ "new-session", "-d", "-s", "replacement" });
     try rec.reconcile();
 
-    const names = try db.listSessionNames(alloc, database, "test");
-    defer {
-        for (names) |name| alloc.free(name);
-        alloc.free(names);
-    }
-    try std.testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "config", "replacement" }),
-        names,
-    );
+    const names = try db.listSessions(alloc, database, "test");
+    defer db.freeSummaries(alloc, names);
+    try std.testing.expectEqual(2, names.len);
+    try std.testing.expectEqualStrings("config", names[0].name);
+    try std.testing.expect(!names[0].live);
+    try std.testing.expectEqualStrings("replacement", names[1].name);
+    try std.testing.expect(names[1].live);
 }
 
 test "failed host snapshot rolls back and retries a session rename" {
@@ -243,12 +244,10 @@ test "failed host snapshot rolls back and retries a session rename" {
     try server.run(&.{ "new-session", "-d", "-s", "new" });
     try database.exec("ALTER TABLE host_status RENAME TO unavailable", .{}, .{});
     try std.testing.expectError(error.SQLiteError, rec.reconcile());
-    const saved = try db.listSessionNames(alloc, database, "test");
-    defer {
-        for (saved) |name| alloc.free(name);
-        alloc.free(saved);
-    }
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"before"}), saved);
+    const saved = try db.listSessions(alloc, database, "test");
+    defer db.freeSummaries(alloc, saved);
+    try std.testing.expectEqual(1, saved.len);
+    try std.testing.expectEqualStrings("before", saved[0].name);
 
     try database.exec("ALTER TABLE unavailable RENAME TO host_status", .{}, .{});
     try server.run(&.{ "kill-session", "-t", "new" });
@@ -258,13 +257,10 @@ test "failed host snapshot rolls back and retries a session rename" {
     var after = (try db.loadSession(alloc, database, "test", "after")) orelse return error.TestUnexpectedResult;
     defer after.deinit(alloc);
 
-    const names = try db.listSessionNames(alloc, database, "test");
-    defer {
-        for (names) |name| alloc.free(name);
-        alloc.free(names);
-    }
+    const names = try db.listSessions(alloc, database, "test");
+    defer db.freeSummaries(alloc, names);
     try std.testing.expectEqual(@as(usize, 1), names.len);
-    try std.testing.expectEqualStrings("after", names[0]);
+    try std.testing.expectEqualStrings("after", names[0].name);
 }
 
 test "integration: a session survives reconcile -> DB -> restore" {

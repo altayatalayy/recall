@@ -301,6 +301,10 @@ fn managedAttach(
     here: bool,
     term_id: []const u8,
 ) !void {
+    const now = std.Io.Timestamp.now(io, .real).toSeconds();
+    tmux.db.touchSession(db, host.id, name, now) catch |err|
+        log.warn("cannot record the use of {s}: {}", .{ name, err });
+
     // Restored and newly created sessions may not have been sampled yet.
     cacheDetachSequence(alloc, io, db, host, name) catch |err| {
         log.warn("cannot refresh detach binding for {s}: {}", .{ name, err });
@@ -314,7 +318,7 @@ fn managedAttach(
         .host = host.id,
         .session = name,
         .attach_pid = @intCast(child.id.?),
-    }, std.Io.Timestamp.now(io, .real).toSeconds()) catch |err| {
+    }, now) catch |err| {
         log.warn("select: could not write attach state: {}", .{err});
     };
     defer active.remove(db, term_id) catch |err| log.warn("select: could not remove attach state: {}", .{err});

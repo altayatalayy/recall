@@ -15,6 +15,8 @@ pub const Candidate = struct {
     host_id: []u8,
     host_alias: []u8,
     name: ?[]u8,
+    last_used: ?i64 = null,
+    live: bool = false,
     task: ?ado.model.Task,
 
     pub fn deinit(self: *Candidate, alloc: std.mem.Allocator) void {
@@ -60,8 +62,13 @@ pub fn buildCandidates(
     for (hosts) |*host| try appendHost(alloc, io, db, cfg, inside_tmux, host, &cands);
 
     const items = try cands.toOwnedSlice(alloc);
-    std.mem.sort(Candidate, items, {}, lessThan);
+    sort(items);
     return items;
+}
+
+/// Live sessions first, then the most recently used. Unreachable hosts come last.
+fn sort(cands: []Candidate) void {
+    std.mem.sort(Candidate, cands, {}, lessThan);
 }
 
 fn appendHost(
@@ -87,18 +94,17 @@ fn appendHost(
         null;
     defer if (exclude) |e| alloc.free(e);
 
-    const names = try tmux.db.listSessionNames(alloc, db, host.id);
-    defer {
-        for (names) |n| alloc.free(n);
-        alloc.free(names);
-    }
+    const sessions = try tmux.db.listSessions(alloc, db, host.id);
+    defer tmux.db.freeSummaries(alloc, sessions);
 
-    try cands.ensureUnusedCapacity(alloc, names.len);
-    for (names) |name| {
-        if (exclude) |e| if (std.mem.eql(u8, e, name)) continue;
+    try cands.ensureUnusedCapacity(alloc, sessions.len);
+    for (sessions) |session| {
+        if (exclude) |e| if (std.mem.eql(u8, e, session.name)) continue;
 
-        var cand = try makeCandidate(alloc, host.id, host.alias, name);
-        cand.task = ticketFor(alloc, io, db, cfg, name);
+        var cand = try makeCandidate(alloc, host.id, host.alias, session.name);
+        cand.last_used = session.last_used;
+        cand.live = session.live;
+        cand.task = ticketFor(alloc, io, db, cfg, session.name);
         cands.appendAssumeCapacity(cand);
     }
 }
@@ -123,6 +129,12 @@ fn makeCandidate(
 }
 
 fn lessThan(_: void, a: Candidate, b: Candidate) bool {
+    if ((a.name == null) != (b.name == null)) return b.name == null;
+    if (a.live != b.live) return a.live;
+    const unknown = std.math.minInt(i64);
+    const a_used = a.last_used orelse unknown;
+    const b_used = b.last_used orelse unknown;
+    if (a_used != b_used) return a_used > b_used;
     switch (std.mem.order(u8, a.host_alias, b.host_alias)) {
         .lt => return true,
         .gt => return false,
@@ -271,4 +283,32 @@ test "excludeSession preserves order and matches stable host ID and session" {
     try std.testing.expectEqual(2, view.len);
     try std.testing.expectEqualStrings("local", view[0].host_id);
     try std.testing.expectEqualStrings("other", view[1].name.?);
+}
+
+test "sort puts live and recently used sessions first" {
+    const cand = struct {
+        fn make(name: ?[]const u8, live: bool, last_used: ?i64) Candidate {
+            return .{
+                .host_id = @constCast("local"),
+                .host_alias = @constCast("local"),
+                .name = if (name) |n| @constCast(n) else null,
+                .live = live,
+                .last_used = last_used,
+                .task = null,
+            };
+        }
+    }.make;
+    var cands = [_]Candidate{
+        cand(null, false, null),
+        cand("never", false, null),
+        cand("old", false, 10),
+        cand("recent", false, 20),
+        cand("idle", true, 5),
+        cand("busy", true, 15),
+    };
+    sort(&cands);
+    for ([_][]const u8{ "busy", "idle", "recent", "old", "never" }, cands[0..5]) |want, got| {
+        try std.testing.expectEqualStrings(want, got.name.?);
+    }
+    try std.testing.expect(cands[5].name == null);
 }
