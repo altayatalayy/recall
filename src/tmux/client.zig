@@ -95,7 +95,7 @@ const TmuxData = struct {
     fn initOrNull(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?TmuxData {
         // tmux reuses session IDs when a new server takes over the socket.
         const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t" ++
-            "#{window_index}\t#{window_name}\t#{?window_active,1,0}\t" ++
+            "#{window_index}\t#{window_name}\t#{automatic-rename}\t#{?window_active,1,0}\t" ++
             "#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t" ++
             "#{?pane_active,1,0}\t#{pane_current_path}";
         const fmt_client = "#{client_session}";
@@ -376,6 +376,7 @@ fn getOrCreateWindow(
     session: *model.Session,
     window_index: u32,
     window_name: []const u8,
+    automatic_rename: bool,
     window_layout: []const u8,
     window_zoomed: bool,
 ) !*model.Window {
@@ -388,6 +389,7 @@ fn getOrCreateWindow(
 
     try session.windows.put(window_index, .{
         .name = owned_name,
+        .automatic_rename = automatic_rename,
         .layout = owned_layout,
         .active_pane_index = 0,
         .is_zoomed = window_zoomed,
@@ -416,6 +418,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         if (std.mem.eql(u8, session_name, monitor_session_name)) continue;
         const window_index = try std.fmt.parseUnsigned(u32, it.next() orelse return error.BadTmuxOutput, 10);
         const window_name = it.next() orelse return error.BadTmuxOutput;
+        const automatic_rename = try parseBool01(it.next() orelse return error.BadTmuxOutput);
         const window_active = try parseBool01(it.next() orelse return error.BadTmuxOutput);
         const window_zoomed = try parseBool01(it.next() orelse return error.BadTmuxOutput);
         const window_layout = it.next() orelse return error.BadTmuxOutput;
@@ -435,7 +438,15 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         const session = try getOrCreateSession(alloc, &state, session_name);
         if (window_active) session.active_window_index = window_index;
 
-        const window = try getOrCreateWindow(alloc, session, window_index, window_name, window_layout, window_zoomed);
+        const window = try getOrCreateWindow(
+            alloc,
+            session,
+            window_index,
+            window_name,
+            automatic_rename,
+            window_layout,
+            window_zoomed,
+        );
         if (window.panes.getPtr(pane_index) != null) return error.BadTmuxOutput;
         const pane_cwd = try alloc.dupe(u8, pane_path);
         errdefer alloc.free(pane_cwd);
@@ -650,7 +661,12 @@ pub fn restoreSession(
                 "new-window", "-d", "-t", window_target, "-c", dir,
             });
         }
-        try runTail(alloc, io, transport, &.{ "rename-window", "-t", window_target, window.name });
+        // rename-window disables automatic naming for the window.
+        if (!window.automatic_rename) {
+            try runTail(alloc, io, transport, &.{
+                "rename-window", "-t", window_target, window.name,
+            });
+        }
 
         // Each split makes the new pane active, so subsequent splits append in index order.
         for (1..window.panes.count()) |offset| {
@@ -872,6 +888,33 @@ test "restoreSession starts each pane in its saved directory without shell input
     var now = try getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
+}
+
+test "restoreSession preserves manual names and leaves automatic windows dynamic" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
+    try server.run(&.{ "new-window", "-t", "work:1" });
+    try server.run(&.{ "rename-window", "-t", "work:1", "backend" });
+
+    var snapshot = try getSessions(alloc, io, &server.transport);
+    defer snapshot.deinit(alloc);
+    const session = snapshot.sessions.getPtr("work").?;
+    try std.testing.expect(session.windows.get(0).?.automatic_rename);
+    try std.testing.expect(!session.windows.get(1).?.automatic_rename);
+    try server.run(&.{ "kill-session", "-t", "work" });
+    try restoreSession(alloc, io, &server.transport, "work", session);
+
+    var restored = try getSessions(alloc, io, &server.transport);
+    defer restored.deinit(alloc);
+    const windows = restored.sessions.get("work").?.windows;
+    try std.testing.expect(windows.get(0).?.automatic_rename);
+    try std.testing.expect(!windows.get(1).?.automatic_rename);
+    try std.testing.expectEqualStrings("backend", windows.get(1).?.name);
 }
 
 test "restoreSession with no server creates only the named session" {

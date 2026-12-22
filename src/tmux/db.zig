@@ -72,6 +72,24 @@ pub fn ensureSchema(db: *sqlite.Db) !void {
         \\);
     ;
     try db.execMulti(schema, .{});
+
+    const column =
+        \\SELECT 1 FROM pragma_table_info('windows') WHERE name = 'automatic_rename'
+    ;
+    if (try db.one(u32, column, .{}, .{}) != null) return;
+
+    // Another connection may have migrated while we waited for the write lock.
+    try db.exec("BEGIN IMMEDIATE", .{}, .{});
+    errdefer db.exec("ROLLBACK", .{}, .{}) catch |err|
+        std.log.err("schema rollback failed: {}", .{err});
+    if (try db.one(u32, column, .{}, .{}) == null) {
+        // Older snapshots cannot distinguish custom names. Preserve them all.
+        try db.exec(
+            \\ALTER TABLE windows ADD COLUMN automatic_rename INTEGER NOT NULL
+            \\    DEFAULT 0 CHECK (automatic_rename IN (0, 1))
+        , .{}, .{});
+    }
+    try db.exec("COMMIT", .{}, .{});
 }
 
 pub const RuntimeDetachSequence = struct {
@@ -163,8 +181,8 @@ pub fn upsertSession(
 
     var insert_window = try db.prepare(
         \\INSERT INTO windows(host, session_name, window_index, window_name, window_layout,
-        \\                    window_zoomed_flag, active_pane_index)
-        \\VALUES(?, ?, ?, ?, ?, ?, ?)
+        \\                    window_zoomed_flag, active_pane_index, automatic_rename)
+        \\VALUES(?, ?, ?, ?, ?, ?, ?, ?)
     );
     defer insert_window.deinit();
 
@@ -187,6 +205,7 @@ pub fn upsertSession(
             window.layout,
             window.is_zoomed,
             window.active_pane_index,
+            window.automatic_rename,
         });
 
         var panes = window.panes.iterator();
@@ -240,7 +259,8 @@ pub fn loadSession(
     errdefer session.deinit(alloc);
 
     var windows = try db.prepare(
-        \\SELECT window_index, window_name, window_layout, window_zoomed_flag, active_pane_index
+        \\SELECT window_index, window_name, window_layout, window_zoomed_flag, active_pane_index,
+        \\       automatic_rename
         \\FROM windows WHERE host = ? AND session_name = ?
     );
     defer windows.deinit();
@@ -251,12 +271,14 @@ pub fn loadSession(
         layout: []u8,
         zoomed: bool,
         active_pane: u32,
+        automatic_rename: bool,
     }, .{ host, name });
     while (try window_rows.nextAlloc(alloc, .{})) |row| {
         errdefer alloc.free(row.name);
         errdefer alloc.free(row.layout);
         try session.windows.put(row.index, .{
             .name = row.name,
+            .automatic_rename = row.automatic_rename,
             .layout = row.layout,
             .is_zoomed = row.zoomed,
             .active_pane_index = row.active_pane,
@@ -333,6 +355,7 @@ fn oneWindowSession(alloc: std.mem.Allocator) !model.Session {
         .layout = try alloc.dupe(u8, "layout0"),
         .active_pane_index = 1,
         .is_zoomed = true,
+        .automatic_rename = true,
         .panes = .init(alloc),
     };
     try window.panes.put(0, .{ .cwd = try alloc.dupe(u8, "/tmp") });
@@ -354,6 +377,24 @@ test "upsertSession roundtrips via loadSession" {
     var loaded = (try loadSession(alloc, db, "local", "s1")) orelse return error.TestUnexpectedResult;
     defer loaded.deinit(alloc);
     try std.testing.expect(model.Session.eql(&session, &loaded));
+}
+
+test "schema upgrade preserves names in old snapshots" {
+    const alloc = std.testing.allocator;
+    var db = try sql.openState(":memory:");
+    defer db.deinit();
+    var session = try oneWindowSession(alloc);
+    defer session.deinit(alloc);
+    try upsertSession(&db, "local", "work", &session);
+    try db.exec("ALTER TABLE windows DROP COLUMN automatic_rename", .{}, .{});
+
+    try ensureSchema(&db);
+    try ensureSchema(&db);
+    var loaded = (try loadSession(alloc, &db, "local", "work")).?;
+    defer loaded.deinit(alloc);
+    const window = loaded.windows.get(0).?;
+    try std.testing.expect(!window.automatic_rename);
+    try std.testing.expectEqualStrings("edit", window.name);
 }
 
 test "upsertSession of one session preserves the others (archived survive)" {

@@ -179,6 +179,7 @@ test "buildCandidates lists a reachable host's sessions" {
         .name = try alloc.dupe(u8, "shell"),
         .layout = try alloc.dupe(u8, "layout"),
         .active_pane_index = 0,
+        .automatic_rename = false,
         .is_zoomed = false,
         .panes = .init(alloc),
     });
@@ -208,6 +209,7 @@ test "buildCandidates collapses an unreachable host to one null-name placeholder
         .name = try alloc.dupe(u8, "shell"),
         .layout = try alloc.dupe(u8, "layout"),
         .active_pane_index = 0,
+        .automatic_rename = false,
         .is_zoomed = false,
         .panes = .init(alloc),
     });
@@ -238,6 +240,7 @@ test "buildCandidates excludes active local session when inside tmux" {
         .name = try alloc.dupe(u8, "shell"),
         .layout = try alloc.dupe(u8, "layout"),
         .active_pane_index = 0,
+        .automatic_rename = false,
         .is_zoomed = false,
         .panes = .init(alloc),
     });

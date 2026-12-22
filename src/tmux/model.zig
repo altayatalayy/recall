@@ -10,6 +10,7 @@ pub const Pane = struct {
 
 pub const Window = struct {
     name: []u8,
+    automatic_rename: bool,
     layout: []u8,
     active_pane_index: u32,
     is_zoomed: bool,
@@ -24,7 +25,9 @@ pub const Window = struct {
     }
 
     pub fn eql(a: *const Window, b: *const Window) bool {
-        if (!std.mem.eql(u8, a.name, b.name)) return false;
+        if (a.automatic_rename != b.automatic_rename) return false;
+        // Automatic names reflect the current process and may change on restore.
+        if (!a.automatic_rename and !std.mem.eql(u8, a.name, b.name)) return false;
         // Layout is intentionally excluded: tmux rewrites the layout string
         // (sizes, checksum) on restore, so a restored window never compares
         // byte-equal even when structurally identical.
@@ -114,6 +117,7 @@ test "TmuxState eql includes active session and layout" {
         .name = try alloc.dupe(u8, "main"),
         .layout = try alloc.dupe(u8, "layout-a"),
         .active_pane_index = 0,
+        .automatic_rename = false,
         .is_zoomed = false,
         .panes = panes_a,
     });
@@ -135,6 +139,7 @@ test "TmuxState eql includes active session and layout" {
         .name = try alloc.dupe(u8, "main"),
         .layout = try alloc.dupe(u8, "layout-a"),
         .active_pane_index = 0,
+        .automatic_rename = false,
         .is_zoomed = false,
         .panes = panes_b,
     });
