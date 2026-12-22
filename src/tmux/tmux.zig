@@ -10,6 +10,5 @@ test {
     _ = @import("model.zig");
     _ = @import("client.zig");
     _ = @import("db.zig");
-    _ = @import("pty.zig");
     _ = @import("transport.zig");
 }

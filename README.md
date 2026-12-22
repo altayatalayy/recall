@@ -4,6 +4,16 @@ Recall saves tmux sessions in SQLite and restores their windows, panes, working
 directories and layouts. Use the fuzzy picker to attach to a live session or
 restore an archived one.
 
+Recall snapshots each host on connection and every 30 seconds thereafter. Changes
+since the last snapshot can be lost, including sessions created and closed between
+polls. Closing a session keeps its most recent snapshot. Restoring it opens new
+shells in the saved directories and preserves manual window names. Automatically
+named windows follow the running command.
+
+Recall skips unfinished restores when saving snapshots. If a restore is interrupted
+and leaves a partial session, inspect it in tmux. Once you have saved any work,
+close that session and select the archive again.
+
 ## Build and install
 
 Install tmux first. On x86-64 Linux with Nix flakes, a systemd user session and
@@ -23,7 +33,7 @@ Recall runs the first `tmux` on PATH unless a host sets its `tmux` path. The
 daemon uses the PATH of your systemd user session, so set it in
 `~/.config/environment.d/` if needed. The installer stops if the daemon would run
 a different tmux version than your shell for a local host. If no tmux server is
-running, the daemon starts one, and the server keeps the daemon's environment. To
+running, the daemon starts an empty one with the daemon's environment. To
 control that environment, start tmux through systemd.
 
 If a connection fails after a tmux upgrade, check the running server’s version.

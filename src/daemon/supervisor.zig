@@ -1,14 +1,12 @@
 const std = @import("std");
 
 const recall = @import("recall_shared");
-const client = recall.client;
 const db = recall.tmux_db;
 const hosts_cfg = recall.hosts_cfg;
 const log = std.log;
 const openState = recall.openState;
 const ConfigWatcher = @import("config_watcher.zig").ConfigWatcher;
 const host_worker = @import("host_worker.zig");
-const shutdown = @import("shutdown.zig");
 const Transport = recall.Transport;
 
 pub const HostEntry = struct {
@@ -17,11 +15,6 @@ pub const HostEntry = struct {
 
     fn start(self: *HostEntry, owner: *HostSupervisor) void {
         self.worker.start(owner.alloc, owner.io, owner.db_path, &self.transport);
-    }
-
-    fn stopAndWait(self: *HostEntry, alloc: std.mem.Allocator, io: std.Io) void {
-        self.worker.stopAndWait(io);
-        client.detachSessionClientsQuiet(alloc, io, &self.transport, client.monitor_session_name);
     }
 };
 
@@ -44,7 +37,7 @@ pub const HostSupervisor = struct {
         var it = self.hosts.valueIterator();
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
-            entry.stopAndWait(self.alloc, self.io);
+            entry.worker.stopAndWait(self.io);
             entry.transport.deinit(self.alloc);
             self.alloc.destroy(entry);
         }
@@ -102,7 +95,7 @@ pub const HostSupervisor = struct {
     pub fn removeHost(self: *HostSupervisor, id: []const u8) void {
         const kv = self.hosts.fetchRemove(id) orelse return;
         const entry = kv.value;
-        entry.stopAndWait(self.alloc, self.io);
+        entry.worker.stopAndWait(self.io);
         deleteHostRows(self.db_path, entry.transport.id);
         entry.transport.deinit(self.alloc);
         self.alloc.destroy(entry);
@@ -117,7 +110,7 @@ pub const HostSupervisor = struct {
         const kv = self.hosts.fetchRemove(id) orelse return error.UnknownHost;
         const entry = kv.value;
 
-        entry.stopAndWait(self.alloc, self.io);
+        entry.worker.stopAndWait(self.io);
         entry.transport.deinit(self.alloc);
         entry.transport = next;
         self.hosts.putAssumeCapacity(entry.transport.id, entry);
@@ -148,8 +141,6 @@ pub fn run(
     cfg_path: []const u8,
     mux_dir: ?[]const u8,
 ) !void {
-    shutdown.installSignalHandlers();
-
     {
         var initial_db = try openState(db_path);
         defer initial_db.deinit();

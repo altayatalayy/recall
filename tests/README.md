@@ -9,7 +9,7 @@ zig build test
 ```
 
 Run the container/process suite when a change touches installed binaries, daemon
-lifecycle behavior, tmux control-mode integration, config reloads, XDG paths, SSH,
+lifecycle behavior, periodic tmux snapshots, config reloads, XDG paths, SSH,
 or terminal attach flows:
 
 ```sh

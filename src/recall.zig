@@ -9,7 +9,6 @@ pub const hosts_cfg = shared.hosts_cfg;
 pub const model = shared.model;
 pub const openState = shared.openState;
 pub const proc = shared.proc;
-pub const pty = shared.pty;
 pub const tmux_db = shared.tmux_db;
 pub const tmux_testutil = shared.tmux_testutil;
 pub const Transport = shared.Transport;

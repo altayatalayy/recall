@@ -7,7 +7,6 @@ pub const model = @import("tmux/model.zig");
 pub const openState = common_db.openState;
 pub const paths = @import("common/paths.zig");
 pub const proc = @import("common/proc.zig");
-pub const pty = @import("tmux/pty.zig");
 pub const shellQuote = @import("tmux/transport.zig").shellQuote;
 pub const tmux_db = @import("tmux/db.zig");
 pub const tmux_testutil = @import("tmux/testutil.zig");

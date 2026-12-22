@@ -224,28 +224,48 @@ fn jumpTo(
     // always attach a fresh client instead.
     const here = inside_tmux and host.kind() == .local;
 
-    if (std.mem.eql(u8, name, tmux.client.monitor_session_name)) {
-        log.err("select: no such session: {s}", .{name});
-        return error.SessionNotFound;
-    }
-
     const live = tmux.client.hasSession(alloc, io, host, name) catch |err| {
+        if (err == error.RestoreInProgress) {
+            log.err(
+                "restore of '{s}' is unfinished. If interrupted, inspect and close " ++
+                    "the partial tmux session before retrying",
+                .{name},
+            );
+        }
         if (err == error.NoTmuxServer) log.err("no tmux server on {s}. Check recall-daemon", .{host.alias});
         return err;
     };
     if (live) {
         log.info("select: '{s}' on {s} is live, attaching", .{ name, host.alias });
-        try managedAttach(alloc, io, db, host, name, here, term_id);
     } else if (try tmux.db.loadSession(alloc, db, host.id, name)) |loaded| {
         var session = loaded;
         defer session.deinit(alloc);
         log.info("select: restoring archived '{s}' on {s}", .{ name, host.alias });
         try tmux.client.restoreSession(alloc, io, host, name, &session);
-        try managedAttach(alloc, io, db, host, name, here, term_id);
     } else {
         log.err("select: no such session: {s}", .{name});
         return error.SessionNotFound;
     }
+    try managedAttach(alloc, io, db, host, name, here, term_id);
+}
+
+fn cacheDetachSequence(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    db: *sqlite.Db,
+    host: *const tmux.Transport,
+    name: []const u8,
+) !void {
+    const seq = try tmux.client.discoverDetachSequence(alloc, io, host, name);
+    try tmux.db.upsertRuntimeDetachSequence(
+        db,
+        host.id,
+        name,
+        &seq.prefix_key,
+        &seq.detach_key,
+        &seq.sequence_bytes,
+        std.Io.Timestamp.now(io, .real).toMilliseconds(),
+    );
 }
 
 /// Bring `name` to the foreground and track the spawned attach while it lives.
@@ -258,6 +278,11 @@ fn managedAttach(
     here: bool,
     term_id: []const u8,
 ) !void {
+    // Restored and newly created sessions may not have been sampled yet.
+    cacheDetachSequence(alloc, io, db, host, name) catch |err| {
+        log.warn("cannot refresh detach binding for {s}: {}", .{ name, err });
+        try tmux.db.deleteRuntimeDetachSequence(db, host.id, name);
+    };
     if (here) return tmux.client.switchClient(alloc, io, host, name);
 
     var child = try tmux.client.spawnAttach(alloc, io, host, name);

@@ -4,13 +4,11 @@ const proc = @import("../common/proc.zig");
 const log = std.log;
 const Transport = @import("transport.zig").Transport;
 
-/// Hidden session the daemon control stream attaches to. Filtered out of every
-/// listing here, never shown to the user or persisted.
-pub const monitor_session_name = "recall-monitor";
+// Set at creation so even a snapshot of the very first pane skips an incomplete restore.
+const restore_marker = "RECALL_RESTORING";
+const restoring = "#{==:#{" ++ restore_marker ++ "},1}";
 
-/// Force tmux to resolve a session name exactly. Bare tmux targets also match a
-/// unique name prefix, so an absent user session named `recall` would otherwise
-/// resolve to the daemon's `recall-monitor` session.
+/// Bare tmux targets can also match a unique prefix.
 fn exactSessionTarget(alloc: std.mem.Allocator, session: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "={s}", .{session});
 }
@@ -40,20 +38,6 @@ pub fn runTmuxServerCmd(alloc: std.mem.Allocator, io: std.Io, argv: []const []co
     }
 }
 
-pub fn detachSessionClientsQuiet(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    transport: *const Transport,
-    session: []const u8,
-) void {
-    const target = exactSessionTarget(alloc, session) catch return;
-    defer alloc.free(target);
-    var cmd = transport.build(alloc, &.{ "detach-client", "-s", target }, false) catch return;
-    defer cmd.deinit(alloc);
-    var res = proc.runStatus(alloc, io, cmd.argv) catch return;
-    res.deinit(alloc);
-}
-
 fn runQuery(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u8 {
     const res = try proc.capture(alloc, io, argv);
     errdefer alloc.free(res.stdout);
@@ -62,16 +46,6 @@ fn runQuery(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u
     if (res.exit_code != 0) {
         log.warn("tmux query failed (term={any}): {s}", .{ res.term, std.mem.trimEnd(u8, res.stderr, "\r\n") });
         return error.CommandFailed;
-    }
-    return res.stdout;
-}
-
-fn runQueryOrEmpty(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u8 {
-    const res = try proc.capture(alloc, io, argv);
-    defer alloc.free(res.stderr);
-    if (res.exit_code != 0) {
-        defer alloc.free(res.stdout);
-        return try alloc.dupe(u8, "");
     }
     return res.stdout;
 }
@@ -94,42 +68,39 @@ const TmuxData = struct {
 
     fn initOrNull(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !?TmuxData {
         // tmux reuses session IDs when a new server takes over the socket.
-        const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t" ++
+        const fmt_pane = "#{pid}:#{start_time}:#{session_id}\t#{session_name}\t#{prefix}\t" ++
             "#{window_index}\t#{window_name}\t#{automatic-rename}\t#{?window_active,1,0}\t" ++
             "#{?window_zoomed_flag,1,0}\t#{window_layout}\t#{pane_index}\t" ++
             "#{?pane_active,1,0}\t#{pane_current_path}";
-        const fmt_client = "#{client_session}";
+        const fmt_client = "#{client_tty}\t#{client_session}";
 
-        var cmd_pane = try transport.build(alloc, &.{ "list-panes", "-a", "-F", fmt_pane }, false);
+        var cmd_pane = try transport.build(alloc, &.{
+            "list-panes", "-a", "-F", fmt_pane, "-f", "#{?" ++ restoring ++ ",0,1}",
+        }, false);
         defer cmd_pane.deinit(alloc);
 
         const pane_res = try proc.capture(alloc, io, cmd_pane.argv);
         defer alloc.free(pane_res.stderr);
         if (pane_res.exit_code != 0) {
             alloc.free(pane_res.stdout);
-            return null;
+            const message = std.mem.trimEnd(u8, pane_res.stderr, "\r\n");
+            // An empty server has no current target for list-panes, even with -a.
+            if (std.mem.eql(u8, message, "no current target")) return .{ .clients = &.{}, .pane = &.{} };
+            const err = sessionQueryError(message);
+            if (err == error.NoTmuxServer) return null;
+            log.warn("cannot list panes on {s}: {s}", .{ transport.alias, message });
+            return err;
         }
         const pane_out = pane_res.stdout;
         errdefer alloc.free(pane_out);
 
         var cmd_clients = try transport.build(alloc, &.{ "list-clients", "-F", fmt_client }, false);
         defer cmd_clients.deinit(alloc);
-        const clients_out = try runQueryOrEmpty(alloc, io, cmd_clients.argv);
+        const clients_out = try runQuery(alloc, io, cmd_clients.argv);
 
         return .{ .clients = clients_out, .pane = pane_out };
     }
 };
-
-fn activeSessionFromClients(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var chosen: []const u8 = "";
-    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\r\n"), '\n');
-    while (it.next()) |line_raw| {
-        const line = std.mem.trimEnd(u8, line_raw, "\r");
-        if (line.len == 0 or std.mem.eql(u8, line, monitor_session_name)) continue;
-        chosen = line;
-    }
-    return try alloc.dupe(u8, chosen);
-}
 
 pub const ClientSession = struct {
     terminal_id: []u8,
@@ -158,7 +129,7 @@ fn parseClientSessions(alloc: std.mem.Allocator, raw: []const u8) ![]ClientSessi
         const tty = fields.next() orelse return error.BadTmuxOutput;
         const session = fields.next() orelse return error.BadTmuxOutput;
         if (fields.next() != null) return error.BadTmuxOutput;
-        if (tty.len == 0 or session.len == 0 or std.mem.eql(u8, session, monitor_session_name)) continue;
+        if (tty.len == 0 or session.len == 0) continue;
 
         var item = try makeClientSession(alloc, tty, session);
         errdefer item.deinit(alloc);
@@ -176,22 +147,14 @@ fn makeClientSession(alloc: std.mem.Allocator, tty: []const u8, session: []const
     return .{ .terminal_id = terminal_id, .session = session_name };
 }
 
-pub fn listClientSessions(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) ![]ClientSession {
-    var cmd = try transport.build(alloc, &.{ "list-clients", "-F", "#{client_tty}\t#{client_session}" }, false);
-    defer cmd.deinit(alloc);
-
-    const raw = try runQueryOrEmpty(alloc, io, cmd.argv);
-    defer alloc.free(raw);
-    return parseClientSessions(alloc, raw);
-}
-
-pub const LiveSessions = std.StringHashMap([]u8);
+pub const LiveSessions = std.StringHashMap(struct { name: []u8, prefix: []u8 });
 
 pub fn freeLiveSessions(live: *LiveSessions) void {
     var it = live.iterator();
     while (it.next()) |entry| {
         live.allocator.free(entry.key_ptr.*);
-        live.allocator.free(entry.value_ptr.*);
+        live.allocator.free(entry.value_ptr.name);
+        live.allocator.free(entry.value_ptr.prefix);
     }
     live.deinit();
 }
@@ -199,25 +162,26 @@ pub fn freeLiveSessions(live: *LiveSessions) void {
 pub const TmuxSnapshot = struct {
     live: LiveSessions,
     state: model.TmuxState,
+    clients: []ClientSession,
+
+    fn freeClients(self: *TmuxSnapshot, alloc: std.mem.Allocator) void {
+        for (self.clients) |*item| item.deinit(alloc);
+        alloc.free(self.clients);
+    }
 
     pub fn deinit(self: *TmuxSnapshot, alloc: std.mem.Allocator) void {
+        self.freeClients(alloc);
         freeLiveSessions(&self.live);
         self.state.deinit(alloc);
         self.* = undefined;
     }
 };
 
+// Only a control prefix (C-x) followed by one printable key is supported.
 pub const DetachSequence = struct {
-    prefix_key: []u8,
-    detach_key: []u8,
-    sequence_bytes: []u8,
-
-    pub fn deinit(self: *DetachSequence, alloc: std.mem.Allocator) void {
-        alloc.free(self.prefix_key);
-        alloc.free(self.detach_key);
-        alloc.free(self.sequence_bytes);
-        self.* = undefined;
-    }
+    prefix_key: [3]u8,
+    detach_key: [1]u8,
+    sequence_bytes: [2]u8,
 };
 
 pub fn discoverDetachSequence(
@@ -228,7 +192,13 @@ pub fn discoverDetachSequence(
 ) !DetachSequence {
     const detach_key = try discoverDetachKey(alloc, io, transport);
     defer alloc.free(detach_key);
-    return discoverDetachSequenceWithKey(alloc, io, transport, session, detach_key);
+    const target = try exactCurrentWindowTarget(alloc, session);
+    defer alloc.free(target);
+    var cmd = try transport.build(alloc, &.{ "show-options", "-Aqv", "-t", target, "prefix" }, false);
+    defer cmd.deinit(alloc);
+    const raw = try runQuery(alloc, io, cmd.argv);
+    defer alloc.free(raw);
+    return detachSequence(std.mem.trim(u8, raw, "\r\n "), detach_key);
 }
 
 pub fn discoverDetachKey(
@@ -244,37 +214,13 @@ pub fn discoverDetachKey(
     return try alloc.dupe(u8, detach);
 }
 
-pub fn discoverDetachSequenceWithKey(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    transport: *const Transport,
-    session: []const u8,
-    detach: []const u8,
-) !DetachSequence {
-    const target = try exactCurrentWindowTarget(alloc, session);
-    defer alloc.free(target);
-    var prefix_cmd = try transport.build(alloc, &.{ "show-options", "-Aqv", "-t", target, "prefix" }, false);
-    defer prefix_cmd.deinit(alloc);
-    const prefix_raw = try runQuery(alloc, io, prefix_cmd.argv);
-    defer alloc.free(prefix_raw);
-    const prefix = std.mem.trim(u8, prefix_raw, "\r\n ");
-    if (prefix.len == 0) return error.NoTmuxPrefix;
-
-    const prefix_byte = try encodeControlPrefix(prefix);
-    const detach_byte = try encodePrintableDetachKey(detach);
-    const sequence = try alloc.alloc(u8, 2);
-    errdefer alloc.free(sequence);
-    sequence[0] = prefix_byte;
-    sequence[1] = detach_byte;
-    const prefix_key = try alloc.dupe(u8, prefix);
-    errdefer alloc.free(prefix_key);
-    const detach_key = try alloc.dupe(u8, detach);
-    errdefer alloc.free(detach_key);
-
+pub fn detachSequence(prefix: []const u8, detach: []const u8) !DetachSequence {
+    const first = try encodeControlPrefix(prefix);
+    const second = try encodePrintableDetachKey(detach);
     return .{
-        .prefix_key = prefix_key,
-        .detach_key = detach_key,
-        .sequence_bytes = sequence,
+        .prefix_key = prefix[0..3].*,
+        .detach_key = .{second},
+        .sequence_bytes = .{ first, second },
     };
 }
 
@@ -340,7 +286,7 @@ fn nextTmuxCommandToken(line: []const u8, cursor: *usize) ?[]const u8 {
     return line[start..cursor.*];
 }
 
-pub fn encodeControlPrefix(key: []const u8) !u8 {
+fn encodeControlPrefix(key: []const u8) !u8 {
     const ctrl = if (std.mem.startsWith(u8, key, "C-"))
         key[2..]
     else
@@ -351,7 +297,7 @@ pub fn encodeControlPrefix(key: []const u8) !u8 {
     return error.UnsupportedPrefixKey;
 }
 
-pub fn encodePrintableDetachKey(key: []const u8) !u8 {
+fn encodePrintableDetachKey(key: []const u8) !u8 {
     if (key.len != 1) return error.UnsupportedDetachKey;
     const ch = key[0];
     if (ch >= 0x20 and ch <= 0x7e) return ch;
@@ -401,7 +347,14 @@ fn getOrCreateWindow(
 fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSnapshot {
     var state = model.TmuxState.init(alloc);
     errdefer state.deinit(alloc);
-    state.active_session_name = try activeSessionFromClients(alloc, data.clients);
+    const clients = try parseClientSessions(alloc, data.clients);
+    errdefer {
+        for (clients) |*item| item.deinit(alloc);
+        alloc.free(clients);
+    }
+    if (clients.len != 0) {
+        state.active_session_name = try alloc.dupe(u8, clients[clients.len - 1].session);
+    }
 
     var live = LiveSessions.init(alloc);
     errdefer freeLiveSessions(&live);
@@ -415,7 +368,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
         const session_id = it.next() orelse return error.BadTmuxOutput;
         const session_name = it.next() orelse return error.BadTmuxOutput;
         if (session_id.len == 0 or session_name.len == 0) continue;
-        if (std.mem.eql(u8, session_name, monitor_session_name)) continue;
+        const prefix = it.next() orelse return error.BadTmuxOutput;
         const window_index = try std.fmt.parseUnsigned(u32, it.next() orelse return error.BadTmuxOutput, 10);
         const window_name = it.next() orelse return error.BadTmuxOutput;
         const automatic_rename = try parseBool01(it.next() orelse return error.BadTmuxOutput);
@@ -432,7 +385,9 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
             errdefer alloc.free(id);
             const name = try alloc.dupe(u8, session_name);
             errdefer alloc.free(name);
-            try live.put(id, name);
+            const owned_prefix = try alloc.dupe(u8, prefix);
+            errdefer alloc.free(owned_prefix);
+            try live.put(id, .{ .name = name, .prefix = owned_prefix });
         }
 
         const session = try getOrCreateSession(alloc, &state, session_name);
@@ -455,6 +410,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
     }
 
     return .{
+        .clients = clients,
         .live = live,
         .state = state,
     };
@@ -462,6 +418,7 @@ fn tmuxSnapshotFromData(alloc: std.mem.Allocator, data: *const TmuxData) !TmuxSn
 
 pub fn getSessions(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !model.TmuxState {
     var snapshot = try getSessionSnapshot(alloc, io, transport) orelse return error.TmuxUnavailable;
+    snapshot.freeClients(alloc);
     freeLiveSessions(&snapshot.live);
     return snapshot.state;
 }
@@ -472,6 +429,11 @@ pub fn getSessionSnapshot(alloc: std.mem.Allocator, io: std.Io, transport: *cons
     return try tmuxSnapshotFromData(alloc, &data);
 }
 
+/// Standalone hosts have no systemd socket to start the server on demand.
+pub fn startServer(alloc: std.mem.Allocator, io: std.Io, transport: *const Transport) !void {
+    try runTail(alloc, io, transport, &.{ "start-server", ";", "set-option", "-s", "exit-empty", "off" });
+}
+
 pub fn hasSession(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -479,7 +441,9 @@ pub fn hasSession(
     name: []const u8,
 ) !bool {
     // has-session returns 1 for both a missing session and a broken connection.
-    var cmd = try transport.build(alloc, &.{ "list-sessions", "-F", "#{session_name}" }, false);
+    var cmd = try transport.build(alloc, &.{
+        "list-sessions", "-F", restoring ++ "#{session_name}",
+    }, false);
     defer cmd.deinit(alloc);
 
     var res = proc.capture(alloc, io, cmd.argv) catch |err| {
@@ -501,7 +465,9 @@ pub fn hasSession(
 
     var names = std.mem.tokenizeScalar(u8, res.stdout, '\n');
     while (names.next()) |session| {
-        if (std.mem.eql(u8, session, name)) return true;
+        if (!std.mem.eql(u8, session[1..], name)) continue;
+        if (session[0] == '1') return error.RestoreInProgress;
+        return true;
     }
     return false;
 }
@@ -623,7 +589,17 @@ pub fn restoreSession(
     const cwd = try startDirectory(alloc, initial, try firstIndex(&initial.panes));
     defer alloc.free(cwd);
     var cmd = try transport.build(alloc, &.{
-        "new-session", "-d", "-s", name, "-c", cwd, "-P", "-F", "#{window_index}",
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-c",
+        cwd,
+        "-e",
+        restore_marker ++ "=1",
+        "-P",
+        "-F",
+        "#{window_index}",
     }, false);
     defer cmd.deinit(alloc);
     const output = try runQuery(alloc, io, cmd.argv);
@@ -690,6 +666,10 @@ pub fn restoreSession(
     const active_window_target = try exactWindowTarget(alloc, name, session.active_window_index);
     defer alloc.free(active_window_target);
     try runTail(alloc, io, transport, &.{ "select-window", "-t", active_window_target });
+
+    const target = try exactSessionTarget(alloc, name);
+    defer alloc.free(target);
+    try runTail(alloc, io, transport, &.{ "set-environment", "-u", "-t", target, restore_marker });
 }
 
 const testutil = @import("testutil.zig");
@@ -728,7 +708,7 @@ test "getSessionSnapshot deduplicates live sessions from pane output" {
 
     try std.testing.expectEqual(@as(usize, 1), snapshot.live.count());
     var names = snapshot.live.valueIterator();
-    try std.testing.expectEqualStrings("main", names.next().?.*);
+    try std.testing.expectEqualStrings("main", names.next().?.name);
     const session = snapshot.state.sessions.getPtr("main") orelse return error.TestUnexpectedResult;
     const window = session.windows.getPtr(0) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), window.panes.count());
@@ -746,38 +726,26 @@ test "session lookup distinguishes an absent server from a failed connection" {
     try std.testing.expectEqual(error.CommandFailed, sessionQueryError("error connecting to /tmp/socket (Permission denied)"));
 }
 
-test "hasSession does not prefix-match the monitor session" {
+test "hasSession requires an exact session name" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var server: testutil.Server = undefined;
     server.init(alloc, io);
     defer server.stop();
     try server.start();
-    try server.run(&.{ "new-session", "-d", "-s", monitor_session_name });
+    try server.run(&.{ "new-session", "-d", "-s", "recall-long" });
 
-    try std.testing.expect(try hasSession(alloc, io, &server.transport, monitor_session_name));
+    try std.testing.expect(try hasSession(alloc, io, &server.transport, "recall-long"));
     try std.testing.expect(!try hasSession(alloc, io, &server.transport, "recall"));
 
     try server.run(&.{ "new-session", "-d", "-s", "recall" });
     try std.testing.expect(try hasSession(alloc, io, &server.transport, "recall"));
 }
 
-test "activeSessionFromClients skips monitor clients" {
-    const alloc = std.testing.allocator;
-
-    const active = try activeSessionFromClients(alloc, "recall-monitor\nalpha\r\ngamma\n");
-    defer alloc.free(active);
-    try std.testing.expectEqualStrings("gamma", active);
-
-    const empty = try activeSessionFromClients(alloc, "recall-monitor\n");
-    defer alloc.free(empty);
-    try std.testing.expectEqualStrings("", empty);
-}
-
 test "parseClientSessions returns user clients only" {
     const alloc = std.testing.allocator;
 
-    const clients = try parseClientSessions(alloc, "/dev/pts/1\trecall-monitor\n/dev/pts/2\talpha\r\n/dev/pts/3\tbeta\n");
+    const clients = try parseClientSessions(alloc, "\n/dev/pts/2\talpha\r\n/dev/pts/3\tbeta\n");
     defer {
         for (clients) |*client_session| client_session.deinit(alloc);
         alloc.free(clients);
@@ -842,11 +810,10 @@ test "discoverDetachSequence queries detach binding from tmux" {
     try server.run(&.{ "unbind-key", "-T", "prefix", "d" });
     try server.run(&.{ "bind-key", "-T", "prefix", "x", "detach-client" });
 
-    var seq = try discoverDetachSequence(alloc, io, &server.transport, "work");
-    defer seq.deinit(alloc);
+    const seq = try discoverDetachSequence(alloc, io, &server.transport, "work");
 
-    try std.testing.expectEqualStrings("C-a", seq.prefix_key);
-    try std.testing.expectEqualStrings("x", seq.detach_key);
+    try std.testing.expectEqualStrings("C-a", &seq.prefix_key);
+    try std.testing.expectEqualStrings("x", &seq.detach_key);
     try std.testing.expectEqual(@as(usize, 2), seq.sequence_bytes.len);
     try std.testing.expectEqual(@as(u8, 0x01), seq.sequence_bytes[0]);
     try std.testing.expectEqual(@as(u8, 'x'), seq.sequence_bytes[1]);
@@ -929,7 +896,8 @@ test "restoreSession with no server creates only the named session" {
     var snapshot = try getSessions(alloc, io, &server.transport);
     defer snapshot.deinit(alloc);
 
-    server.stop(); // tear the whole server down to simulate "no server"
+    server.stop();
+    server.init(alloc, io); // Use a fresh socket while the previous server exits.
     try std.testing.expect((try getSessionSnapshot(alloc, io, &server.transport)) == null);
 
     try restoreSession(alloc, io, &server.transport, "src", snapshot.sessions.getPtr("src").?);

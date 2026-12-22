@@ -159,18 +159,13 @@ pub fn loadRuntimeDetachSequence(
     , .{}, .{ host, session });
 }
 
-/// Replace one session's full structure. Other sessions are untouched, so
-/// archived (non-live) sessions survive a live-session sync.
+/// Replace a live session within the caller's host transaction.
 pub fn upsertSession(
     db: *sqlite.Db,
     host: []const u8,
     name: []const u8,
     session: *const model.Session,
 ) !void {
-    try db.exec("BEGIN IMMEDIATE", .{}, .{});
-    errdefer db.exec("ROLLBACK", .{}, .{}) catch |err|
-        std.log.err("session rollback failed: {}", .{err});
-
     // Deleting the session cascades to its windows and panes.
     try deleteSession(db, host, name);
     try db.exec(
@@ -214,8 +209,6 @@ pub fn upsertSession(
             try insert_pane.exec(.{}, .{ host, name, index, pane.key_ptr.*, pane.value_ptr.cwd });
         }
     }
-
-    try db.exec("COMMIT", .{}, .{});
 }
 
 pub fn deleteSession(db: *sqlite.Db, host: []const u8, name: []const u8) !void {

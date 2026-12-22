@@ -7,7 +7,6 @@ const client = recall.client;
 const db = recall.tmux_db;
 const log = std.log;
 const model = recall.model;
-const StateDb = @import("state_db.zig").StateDb;
 const Transport = recall.Transport;
 
 pub const Reconciler = struct {
@@ -16,7 +15,6 @@ pub const Reconciler = struct {
     db: *sqlite.Db,
     transport: *const Transport,
     known: client.LiveSessions,
-    state_db: ?*StateDb = null,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -33,163 +31,99 @@ pub const Reconciler = struct {
         };
     }
 
-    pub fn initOwned(
-        alloc: std.mem.Allocator,
-        io: std.Io,
-        state: *StateDb,
-        transport: *const Transport,
-    ) Reconciler {
-        var self = init(alloc, io, &state.db, transport);
-        self.state_db = state;
-        return self;
-    }
-
     pub fn deinit(self: *Reconciler) void {
         client.freeLiveSessions(&self.known);
     }
 
-    pub fn recoverDb(self: *Reconciler) void {
-        const state = self.state_db orelse return;
-        state.recover(self.transport.id);
-    }
-
     pub fn reconcile(self: *Reconciler) !void {
-        self.recoverDb();
+        const host = self.transport.id;
 
-        var snapshot = (try client.getSessionSnapshot(
+        var snapshot = try client.getSessionSnapshot(self.alloc, self.io, self.transport) orelse blk: {
+            try client.startServer(self.alloc, self.io, self.transport);
+            break :blk try client.getSessionSnapshot(self.alloc, self.io, self.transport) orelse
+                return error.NoTmuxServer;
+        };
+        defer snapshot.deinit(self.alloc);
+
+        // Finish all transport calls before taking SQLite's write lock.
+        const key = if (snapshot.live.count() == 0) null else client.discoverDetachKey(
             self.alloc,
             self.io,
             self.transport,
-        )) orelse return;
-        defer snapshot.deinit(self.alloc);
-
-        var sessions = snapshot.live.iterator();
-        while (sessions.next()) |session| {
-            const previous = self.known.get(session.key_ptr.*) orelse continue;
-            if (std.mem.eql(u8, previous, session.value_ptr.*)) continue;
-
-            try db.deleteSession(self.db, self.transport.id, previous);
-            try db.deleteRuntimeDetachSequence(self.db, self.transport.id, previous);
-        }
-
-        std.mem.swap(client.LiveSessions, &self.known, &snapshot.live);
-        if (self.known.count() == 0) return;
-
-        var detach_key_err: ?anyerror = null;
-        const detach_key: ?[]u8 = client.discoverDetachKey(self.alloc, self.io, self.transport) catch |err| blk: {
-            detach_key_err = err;
+        ) catch |err| blk: {
+            if (err == error.Canceled) return error.Canceled;
+            log.warn("daemon[{s}]: cannot discover detach key: {}", .{ host, err });
             break :blk null;
         };
-        defer if (detach_key) |key| self.alloc.free(key);
+        defer if (key) |k| self.alloc.free(k);
 
-        var it = snapshot.state.sessions.iterator();
-        while (it.next()) |entry| {
-            try db.upsertSession(self.db, self.transport.id, entry.key_ptr.*, entry.value_ptr);
-            if (detach_key) |key| {
-                self.refreshDetachSequenceWithKey(entry.key_ptr.*, key) catch |err| self.forgetBadDetachSequence(entry.key_ptr.*, err);
-            } else {
-                self.forgetBadDetachSequence(entry.key_ptr.*, detach_key_err orelse error.NoDetachClientBinding);
-            }
+        try self.saveSnapshot(&snapshot, key);
+        std.mem.swap(client.LiveSessions, &self.known, &snapshot.live);
+    }
+
+    fn saveSnapshot(self: *Reconciler, snapshot: *const client.TmuxSnapshot, key: ?[]const u8) !void {
+        const host = self.transport.id;
+        const now = std.Io.Timestamp.now(self.io, .real);
+        try self.db.exec("BEGIN IMMEDIATE", .{}, .{});
+        errdefer self.db.exec("ROLLBACK", .{}, .{}) catch |err|
+            log.err("daemon[{s}]: snapshot rollback failed: {}", .{ host, err });
+
+        // Missing sessions are archives. Only a known ID changing name is a rename.
+        var sessions = snapshot.live.iterator();
+        while (sessions.next()) |entry| {
+            const previous = self.known.get(entry.key_ptr.*) orelse continue;
+            if (std.mem.eql(u8, previous.name, entry.value_ptr.name)) continue;
+            try db.deleteSession(self.db, host, previous.name);
+            try db.deleteRuntimeDetachSequence(self.db, host, previous.name);
         }
 
-        if (snapshot.state.active_session_name.len == 0) return;
-
-        const now = std.Io.Timestamp.now(self.io, .real).toSeconds();
-        try db.setActiveSession(self.db, self.transport.id, snapshot.state.active_session_name);
-        switch (self.transport.kind()) {
-            .local => try self.updateLocalAttachState(now),
-            .ssh, .docker, .layered => try active.updateHostSession(
+        var live = snapshot.live.valueIterator();
+        while (live.next()) |item| {
+            const name = item.name;
+            try db.upsertSession(self.db, host, name, snapshot.state.sessions.getPtr(name).?);
+            const detach = key orelse {
+                try db.deleteRuntimeDetachSequence(self.db, host, name);
+                continue;
+            };
+            const seq = client.detachSequence(item.prefix, detach) catch |err| {
+                log.warn("daemon[{s}]: cannot encode detach for {s}: {}", .{ host, name, err });
+                try db.deleteRuntimeDetachSequence(self.db, host, name);
+                continue;
+            };
+            try db.upsertRuntimeDetachSequence(
                 self.db,
-                self.transport.id,
-                snapshot.state.active_session_name,
-                now,
-            ),
-        }
-    }
-
-    pub fn refreshDetachSequence(self: *Reconciler, session: []const u8) !void {
-        self.recoverDb();
-        var seq = try client.discoverDetachSequence(self.alloc, self.io, self.transport, session);
-        defer seq.deinit(self.alloc);
-        try db.upsertRuntimeDetachSequence(
-            self.db,
-            self.transport.id,
-            session,
-            seq.prefix_key,
-            seq.detach_key,
-            seq.sequence_bytes,
-            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
-        );
-        log.debug("daemon[{s}]: detach sequence {s}:{s} for session '{s}'", .{ self.transport.id, seq.prefix_key, seq.detach_key, session });
-    }
-
-    fn refreshDetachSequenceWithKey(self: *Reconciler, session: []const u8, detach_key: []const u8) !void {
-        self.recoverDb();
-        var seq = try client.discoverDetachSequenceWithKey(self.alloc, self.io, self.transport, session, detach_key);
-        defer seq.deinit(self.alloc);
-        try db.upsertRuntimeDetachSequence(
-            self.db,
-            self.transport.id,
-            session,
-            seq.prefix_key,
-            seq.detach_key,
-            seq.sequence_bytes,
-            std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
-        );
-        log.debug("daemon[{s}]: detach sequence {s}:{s} for session '{s}'", .{ self.transport.id, seq.prefix_key, seq.detach_key, session });
-    }
-
-    pub fn refreshActiveDetachSequence(self: *Reconciler) void {
-        self.recoverDb();
-        const session = db.getActiveSession(self.alloc, self.db, self.transport.id) catch |err| {
-            log.warn("daemon[{s}]: active session lookup failed before detach refresh: {}", .{ self.transport.id, err });
-            return;
-        } orelse return;
-        defer self.alloc.free(session);
-        self.refreshDetachSequence(session) catch |err| self.forgetBadDetachSequence(session, err);
-    }
-
-    pub fn refreshKnownDetachSequences(self: *Reconciler) void {
-        self.recoverDb();
-        if (self.known.count() == 0) return;
-
-        const detach_key = client.discoverDetachKey(self.alloc, self.io, self.transport) catch |err| {
-            var forget_it = self.known.iterator();
-            while (forget_it.next()) |entry| {
-                self.forgetBadDetachSequence(entry.value_ptr.*, err);
-            }
-            return;
-        };
-        defer self.alloc.free(detach_key);
-
-        var it = self.known.iterator();
-        while (it.next()) |entry| {
-            self.refreshDetachSequenceWithKey(entry.value_ptr.*, detach_key) catch |err| self.forgetBadDetachSequence(entry.value_ptr.*, err);
-        }
-    }
-
-    fn forgetBadDetachSequence(self: *Reconciler, session: []const u8, err: anyerror) void {
-        log.warn("daemon[{s}]: detach sequence discovery failed for session '{s}': {}; clearing runtime row", .{ self.transport.id, session, err });
-        db.deleteRuntimeDetachSequence(self.db, self.transport.id, session) catch |delete_err|
-            log.warn("daemon[{s}]: could not clear runtime detach row for session '{s}': {}", .{ self.transport.id, session, delete_err });
-    }
-
-    fn updateLocalAttachState(self: *Reconciler, now: i64) !void {
-        const clients = try client.listClientSessions(self.alloc, self.io, self.transport);
-        defer {
-            for (clients) |*client_session| client_session.deinit(self.alloc);
-            self.alloc.free(clients);
-        }
-
-        for (clients) |client_session| {
-            try active.updateTerminalSession(
-                self.db,
-                self.transport.id,
-                client_session.terminal_id,
-                client_session.session,
-                now,
+                host,
+                name,
+                &seq.prefix_key,
+                &seq.detach_key,
+                &seq.sequence_bytes,
+                now.toMilliseconds(),
             );
         }
+
+        const current = snapshot.state.active_session_name;
+        if (snapshot.state.sessions.contains(current)) {
+            try db.setActiveSession(self.db, host, current);
+            switch (self.transport.kind()) {
+                .local => for (snapshot.clients) |item| {
+                    try active.updateTerminalSession(
+                        self.db,
+                        host,
+                        item.terminal_id,
+                        item.session,
+                        now.toSeconds(),
+                    );
+                },
+                .ssh, .docker, .layered => try active.updateHostSession(
+                    self.db,
+                    host,
+                    current,
+                    now.toSeconds(),
+                ),
+            }
+        }
+        try db.setHostOnline(self.db, host, true, now.toSeconds());
+        try self.db.exec("COMMIT", .{}, .{});
     }
 };
 
@@ -225,7 +159,7 @@ test "reconcile keeps missing live sessions as restorable snapshots" {
     keep.deinit(alloc);
 }
 
-test "reconcile is a no-op when the server is gone" {
+test "reconcile starts an empty standalone server and keeps archived sessions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var connection = try openState(":memory:");
@@ -243,7 +177,11 @@ test "reconcile is a no-op when the server is gone" {
     try rec.reconcile();
 
     server.stop();
+    server.init(alloc, io);
     try rec.reconcile();
+    var empty = try client.getSessions(alloc, io, &server.transport);
+    defer empty.deinit(alloc);
+    try std.testing.expectEqual(0, empty.sessions.count());
 
     var work = (try db.loadSession(alloc, database, "test", "work")) orelse return error.TestUnexpectedResult;
     work.deinit(alloc);
@@ -282,7 +220,7 @@ test "reconcile preserves sessions across a server restart" {
     );
 }
 
-test "reconcile removes the old DB row when a live session is renamed" {
+test "failed host snapshot rolls back and retries a session rename" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var connection = try openState(":memory:");
@@ -300,6 +238,20 @@ test "reconcile removes the old DB row when a live session is renamed" {
     try rec.reconcile();
 
     try server.run(&.{ "rename-session", "-t", "before", "after" });
+
+    // Fail the last write. Neither the rename nor a new session may be committed.
+    try server.run(&.{ "new-session", "-d", "-s", "new" });
+    try database.exec("ALTER TABLE host_status RENAME TO unavailable", .{}, .{});
+    try std.testing.expectError(error.SQLiteError, rec.reconcile());
+    const saved = try db.listSessionNames(alloc, database, "test");
+    defer {
+        for (saved) |name| alloc.free(name);
+        alloc.free(saved);
+    }
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"before"}), saved);
+
+    try database.exec("ALTER TABLE unavailable RENAME TO host_status", .{}, .{});
+    try server.run(&.{ "kill-session", "-t", "new" });
     try rec.reconcile();
 
     try std.testing.expect((try db.loadSession(alloc, database, "test", "before")) == null);
@@ -349,4 +301,43 @@ test "integration: a session survives reconcile -> DB -> restore" {
     defer now.deinit(alloc);
     const after = now.sessions.getPtr("proj") orelse return error.TestUnexpectedResult;
     try std.testing.expect(model.Session.eql(before, after));
+}
+
+test "an interrupted restore cannot replace the archive or block other sessions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var database = try openState(":memory:");
+    defer database.deinit();
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "work" });
+    try server.run(&.{ "new-window", "-t", "work" });
+    var rec = Reconciler.init(alloc, io, &database, &server.transport);
+    defer rec.deinit();
+    try rec.reconcile();
+
+    try server.run(&.{ "kill-session", "-t", "work" });
+    try server.run(&.{ "new-session", "-d", "-s", "work", "-e", "RECALL_RESTORING=1" });
+    try server.run(&.{ "new-session", "-d", "-s", "other" });
+    try server.run(&.{ "set-option", "-t", "other", "prefix", "C-a" });
+    try rec.reconcile();
+    try std.testing.expectError(error.RestoreInProgress, client.hasSession(alloc, io, &server.transport, "work"));
+    var seq = (try db.loadRuntimeDetachSequence(alloc, &database, "test", "other")).?;
+    defer seq.deinit(alloc);
+    try std.testing.expectEqualStrings("C-a", seq.prefix_key);
+
+    try server.run(&.{ "kill-session", "-t", "work" });
+    try rec.reconcile();
+    var archived = (try db.loadSession(alloc, &database, "test", "work")).?;
+    defer archived.deinit(alloc);
+    try std.testing.expectEqual(2, archived.windows.count());
+    try client.restoreSession(alloc, io, &server.transport, "work", &archived);
+    try std.testing.expect(try client.hasSession(alloc, io, &server.transport, "work"));
+    try server.run(&.{ "new-window", "-t", "work" });
+    try rec.reconcile();
+    var saved = (try db.loadSession(alloc, &database, "test", "work")).?;
+    defer saved.deinit(alloc);
+    try std.testing.expectEqual(3, saved.windows.count());
 }

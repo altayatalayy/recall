@@ -205,17 +205,6 @@ db_host_rows_are_gone() {
   [ "$got" = 0 ]
 }
 
-monitor_state() {
-  local server=$1 session=$2 expected=$3 clients
-  tmux -L "$server" has-session -t "=$session" || return 1
-  clients=$(tmux -L "$server" list-clients -F "#{client_session}") || return 1
-  if [[ $expected == attached ]]; then
-    [[ $clients == *recall-monitor* ]]
-  else
-    [[ $clients != *recall-monitor* ]]
-  fi
-}
-
 ssh_cmd() {
   ssh -p 2222 \
     -i "$ssh_key" \
@@ -289,7 +278,20 @@ stop_daemon() {
   done
   wait "$pid" || rc=$?
   daemon_pid=
-  [ "$rc" -eq 0 ] || fail "daemon exited with status $rc"
+  [[ $rc == 0 || $rc == 143 ]] || fail "daemon exited with status $rc"
+}
+
+test_empty_startup() {
+  say "empty server startup"
+  write_hosts <<'JSON'
+[{"id": "empty", "kind": "local", "server_opts": ["-L", "recall-e2e-empty"]}]
+JSON
+  start_daemon
+  eventually "empty host offline" db_host_online_is empty 1
+  local sessions
+  sessions=$(tmux -L recall-e2e-empty list-sessions) || fail "no standalone server"
+  [[ -z $sessions ]] || fail "daemon created a session"
+  stop_daemon
 }
 
 test_initial_sync() {
@@ -468,15 +470,19 @@ test_archived_restore() {
   write_hosts_fixture drop-b
   eventually "local-a was not available before archive restore" \
     list_contains_all "[local-a] alpha"
-  # `recall` is intentionally a prefix of the hidden `recall-monitor` session.
-  # Bare tmux targets prefix-match, so this locks down exact user-session targeting.
+  # Bare tmux targets also match a unique prefix.
+  start_named_tmux recall-e2e-a recall-long
   start_named_tmux recall-e2e-a recall
-  eventually "archived source session was not persisted" list_contains_all "[local-a] recall"
+  eventually "archived source session was not persisted" db_session_count_is local-a recall 1
   tmux -L recall-e2e-a kill-session -t '=recall' || fail 'could not archive recall'
   if tmux -L recall-e2e-a has-session -t '=recall' 2>/dev/null; then
     fail "archived session is still live"
   fi
 
+  # A restored session must be switchable before the next snapshot.
+  sqlite3 -cmd '.timeout 1000' "$db_path" \
+    "DELETE FROM runtime_detach_sequence WHERE host_id='local-a' AND session_id='recall';" \
+    || fail "cannot clear old detach binding"
   expect -f /etc/recall/attach.expect local-a recall-e2e-a recall || fail "restore failed"
 }
 
@@ -493,12 +499,12 @@ test_daemon_shutdown() {
   write_hosts_fixture drop-b
   start_daemon
 
-  eventually "local monitor missing" monitor_state recall-e2e-a alpha attached
-  eventually "SSH monitor missing" monitor_state recall-e2e-ssh remote attached
+  eventually "local host offline" db_host_online_is local-a 1
+  eventually "SSH host offline" db_host_online_is ssh-c 1
   stop_daemon
-  eventually "local shutdown failed" monitor_state recall-e2e-a alpha detached
-  eventually "SSH shutdown failed" monitor_state recall-e2e-ssh remote detached
   list_contains_all "[local-a] alpha" "[ssh-c] remote" || fail "lost state after shutdown"
+  tmux -L recall-e2e-a has-session -t '=alpha' || fail "lost local session"
+  tmux -L recall-e2e-ssh has-session -t '=remote' || fail "lost SSH session"
 }
 
 test_cli() {
@@ -526,6 +532,7 @@ for tool in recall recall-daemon recall-hotkey tmux expect ssh ssh-keygen sqlite
 done
 mkdir --parents "$cfg_dir" "$XDG_DATA_HOME" "$tmux_dir" || fail "cannot create test directories"
 test_cli
+test_empty_startup
 start_ssh
 start_tmux_fixtures
 write_hosts_fixture initial

@@ -11,7 +11,9 @@ proc fail {message} {
 proc wait_for_session {name} {
     global server host env timeout
     set db "$env(XDG_DATA_HOME)/recall/recall.db"
-    set query "SELECT session_name FROM attach_state WHERE host = '$host'"
+    set query "SELECT a.session_name FROM attach_state a
+               JOIN runtime_detach_sequence d ON a.host=d.host_id AND a.session_name=d.session_id
+               WHERE a.host='$host' AND hex(d.sequence_bytes)='0264'"
     set deadline [expr {[clock seconds] + $timeout}]
 
     while {[clock seconds] < $deadline} {
@@ -22,7 +24,7 @@ proc wait_for_session {name} {
         }
         after 100
     }
-    fail "Expected a client and attach record for $host:$name"
+    fail "Expected a client, attach record and detach binding for $host:$name"
 }
 
 spawn recall select --fallback "$host:$session"
@@ -39,6 +41,8 @@ if {$switch_to ne ""} {
     set tty [exec tmux -L $server list-clients -f $filter -F {#{client_tty}}]
     exec tmux -L $server new-session -d -s $switch_to
     exec tmux -L $server switch-client -c $tty -t =$switch_to
+    # An external switch is observed on the next 30-second poll.
+    set timeout 40
     wait_for_session $switch_to
 }
 
