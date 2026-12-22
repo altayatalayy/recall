@@ -351,6 +351,13 @@ pub fn loadSession(
     return session;
 }
 
+/// Session names across all hosts, without duplicates. The caller owns the names and the slice.
+pub fn listAllNames(alloc: std.mem.Allocator, db: *sqlite.Db) ![][]u8 {
+    var stmt = try db.prepare("SELECT DISTINCT session_name FROM sessions ORDER BY session_name");
+    defer stmt.deinit();
+    return stmt.all([]u8, alloc, .{}, .{});
+}
+
 pub const SessionSummary = struct {
     name: []u8,
     last_used: ?i64,

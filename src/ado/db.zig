@@ -75,6 +75,10 @@ pub fn loadTaskFromDb(alloc: std.mem.Allocator, db: *sqlite.Db, id: i64) !?model
     };
 }
 
+pub fn hasTask(db: *sqlite.Db, id: i64) !bool {
+    return try db.one(u32, "SELECT 1 FROM tasks WHERE id = ?", .{}, .{id}) != null;
+}
+
 /// Ids of open (non-closed) tasks whose cached copy is older than the TTL.
 /// Caller owns the returned slice.
 pub fn selectStaleOpenTaskIds(

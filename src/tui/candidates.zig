@@ -4,7 +4,6 @@ const tmux = @import("../tmux/tmux.zig");
 const ado = @import("../ado/ado.zig");
 const openState = @import("../common/db.zig").openState;
 
-const AdoConfig = ado.Config;
 const Transport = tmux.Transport;
 const log = std.log;
 
@@ -47,9 +46,7 @@ pub fn excludeSession(cands: []Candidate, host: []const u8, session: []const u8)
 
 pub fn buildCandidates(
     alloc: std.mem.Allocator,
-    io: std.Io,
     db: *sqlite.Db,
-    cfg: ?AdoConfig,
     inside_tmux: bool,
     hosts: []const Transport,
 ) ![]Candidate {
@@ -59,7 +56,7 @@ pub fn buildCandidates(
         cands.deinit(alloc);
     }
 
-    for (hosts) |*host| try appendHost(alloc, io, db, cfg, inside_tmux, host, &cands);
+    for (hosts) |*host| try appendHost(alloc, db, inside_tmux, host, &cands);
 
     const items = try cands.toOwnedSlice(alloc);
     sort(items);
@@ -73,9 +70,7 @@ fn sort(cands: []Candidate) void {
 
 fn appendHost(
     alloc: std.mem.Allocator,
-    io: std.Io,
     db: *sqlite.Db,
-    cfg: ?AdoConfig,
     inside_tmux: bool,
     host: *const Transport,
     cands: *std.ArrayList(Candidate),
@@ -104,7 +99,7 @@ fn appendHost(
         var cand = try makeCandidate(alloc, host.id, host.alias, session.name);
         cand.last_used = session.last_used;
         cand.live = session.live;
-        cand.task = ticketFor(alloc, io, db, cfg, session.name);
+        cand.task = savedTicket(alloc, db, session.name);
         cands.appendAssumeCapacity(cand);
     }
 }
@@ -148,31 +143,13 @@ fn lessThan(_: void, a: Candidate, b: Candidate) bool {
     return std.mem.lessThan(u8, a.name orelse "", b.name orelse "");
 }
 
-fn ticketFor(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    db: *sqlite.Db,
-    cfg: ?AdoConfig,
-    name: []const u8,
-) ?ado.model.Task {
-    const ado_cfg = cfg orelse return null;
+/// The ticket timer fetches tickets. Waiting for the network here would delay the picker.
+fn savedTicket(alloc: std.mem.Allocator, db: *sqlite.Db, name: []const u8) ?ado.model.Task {
     const id = ado.model.parseTicketId(name) orelse return null;
-    var cached = ado.db.loadTaskFromDb(alloc, db, @intCast(id)) catch |err| blk: {
-        log.warn("ado: cached ticket {d} unavailable: {}", .{ id, err });
-        break :blk null;
+    return ado.db.loadTaskFromDb(alloc, db, @intCast(id)) catch |err| {
+        log.warn("ado: saved ticket {d} unavailable: {}", .{ id, err });
+        return null;
     };
-
-    const now = std.Io.Timestamp.now(io, .real).toSeconds();
-    const stale = if (cached) |t| t.shouldRefetch(now, ado_cfg.ticket_ttl_s) else true;
-    if (!stale) return cached;
-
-    const fresh = ado.client.fetchTask(alloc, io, ado_cfg, id) catch |err| {
-        log.warn("ado: fetch ticket {d} failed: {}", .{ id, err });
-        return cached;
-    };
-    ado.db.upsertTask(db, &fresh) catch |err| log.warn("ado: cache ticket {d} failed: {}", .{ id, err });
-    if (cached) |*t| t.deinit(alloc);
-    return fresh;
 }
 
 fn testCand(alloc: std.mem.Allocator, host: []const u8, name: []const u8) !Candidate {
@@ -200,7 +177,7 @@ test "buildCandidates lists a reachable host's sessions" {
     try tmux.db.upsertSession(db, host.id, "ssh-work", &session);
     try tmux.db.setHostOnline(db, host.id, true, 100);
 
-    const cands = try buildCandidates(alloc, std.testing.io, db, null, false, &.{host});
+    const cands = try buildCandidates(alloc, db, false, &.{host});
     defer freeCandidates(alloc, cands);
 
     try std.testing.expectEqual(@as(usize, 1), cands.len);
@@ -231,7 +208,7 @@ test "buildCandidates collapses an unreachable host to one null-name placeholder
     try tmux.db.upsertSession(db, host.id, "shared", &session);
     try tmux.db.setHostOnline(db, host.id, false, 100);
 
-    const cands = try buildCandidates(alloc, std.testing.io, db, null, false, &.{host});
+    const cands = try buildCandidates(alloc, db, false, &.{host});
     defer freeCandidates(alloc, cands);
 
     try std.testing.expectEqual(@as(usize, 1), cands.len);
@@ -263,7 +240,7 @@ test "buildCandidates excludes active local session when inside tmux" {
     try tmux.db.setActiveSession(db, host.id, "active");
     try tmux.db.setHostOnline(db, host.id, true, 100);
 
-    const cands = try buildCandidates(alloc, std.testing.io, db, null, true, &.{host});
+    const cands = try buildCandidates(alloc, db, true, &.{host});
     defer freeCandidates(alloc, cands);
 
     try std.testing.expectEqual(@as(usize, 1), cands.len);

@@ -88,7 +88,8 @@ another tmux version.
 ## Azure DevOps
 
 To show ticket titles and states for sessions named after ticket IDs, create
-`~/.config/recall/ado.json`. The timer skips refreshes until this file exists.
+`~/.config/recall/ado.json`. A timer then fetches new and stale tickets every
+15 minutes. Run `recall tickets` to fetch them immediately.
 The `pat_command` must print your token to stdout. Use an absolute executable
 path if the command is outside your systemd user session’s `PATH`.
 

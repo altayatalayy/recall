@@ -14,7 +14,7 @@ const Arguments = union(enum) {
     pub const descriptions = .{
         .list = "list live and saved sessions",
         .select = "jump to a session (no name -> picker)",
-        .tickets = "refresh stale open Azure tickets",
+        .tickets = "fetch new and stale Azure tickets",
         .version = "print the version",
     };
 };

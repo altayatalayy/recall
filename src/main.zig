@@ -85,9 +85,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     defer hosts.deinit();
     const host_list = try hosts.toBorrowedSlice(alloc);
     defer alloc.free(host_list);
-    var ado_cfg = loadAdoConfigForDisplay(alloc, io, ado_cfg_path);
-    defer if (ado_cfg) |*ac| ac.deinit(alloc);
-    const cands = try tui.candidates.buildCandidates(alloc, io, db, ado_cfg, inside_tmux, host_list);
+    const cands = try tui.candidates.buildCandidates(alloc, db, inside_tmux, host_list);
     defer tui.candidates.freeCandidates(alloc, cands);
 
     if (command == .list) {
@@ -130,10 +128,10 @@ fn refreshTickets(
     };
 
     const now = std.Io.Timestamp.now(io, .real).toSeconds();
-    const ids = try ado.db.selectStaleOpenTaskIds(alloc, db, now, cfg.ticket_ttl_s);
+    const ids = try ticketsToFetch(alloc, db, now, cfg.ticket_ttl_s);
     defer alloc.free(ids);
 
-    // Fetch every stale ticket concurrently; HTTP latency dominates and
+    // Fetch every ticket concurrently; HTTP latency dominates and
     // the requests are independent. Results land in per-id slots so the
     // upserts can run serially afterward — `db` is one SQLite handle.
     const results = try alloc.alloc(?ado.model.Task, ids.len);
@@ -153,6 +151,31 @@ fn refreshTickets(
     }
 }
 
+/// Stale open tickets and tickets that only a session name mentions. The caller owns the slice.
+fn ticketsToFetch(
+    alloc: std.mem.Allocator,
+    db: *sqlite.Db,
+    now: i64,
+    ttl_seconds: i64,
+) ![]i64 {
+    const stale = try ado.db.selectStaleOpenTaskIds(alloc, db, now, ttl_seconds);
+    var ids: std.ArrayList(i64) = .fromOwnedSlice(stale);
+    errdefer ids.deinit(alloc);
+
+    const names = try tmux.db.listAllNames(alloc, db);
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (names) |name| {
+        const id: i64 = @intCast(ado.model.parseTicketId(name) orelse continue);
+        if (try ado.db.hasTask(db, id)) continue;
+        // Names that differ only in leading zeros refer to the same ticket.
+        if (std.mem.indexOfScalar(i64, ids.items, id) == null) try ids.append(alloc, id);
+    }
+    return ids.toOwnedSlice(alloc);
+}
+
 /// One group task: fetch a ticket into its slot, leaving it null (and logging) on
 /// failure so a single bad fetch never sinks the batch.
 fn fetchTaskInto(
@@ -165,13 +188,6 @@ fn fetchTaskInto(
     slot.* = ado.client.fetchTask(alloc, io, cfg, id) catch |err| {
         log.warn("tickets: fetch {d} failed: {}", .{ id, err });
         return;
-    };
-}
-
-fn loadAdoConfigForDisplay(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?ado.Config {
-    return ado.config.load(alloc, io, path) catch |err| {
-        log.warn("ado: could not load {s}: {}", .{ path, err });
-        return null;
     };
 }
 
@@ -383,4 +399,32 @@ test "a busy restore lock blocks recovery but never blocks live sessions" {
         ensureSession(alloc, io, &db, dir, host, "work"),
     );
     try std.testing.expect(try tmux.client.sessionStatus(alloc, io, host, "work") == .incomplete);
+}
+
+test "ticketsToFetch covers stale tickets and sessions without a saved ticket" {
+    const alloc = std.testing.allocator;
+    var db = try state_db.openState(":memory:");
+    defer db.deinit();
+    var session = tmux.model.Session{ .windows = .init(alloc), .active_window_index = 0 };
+    defer session.deinit(alloc);
+    for ([_][]const u8{ "A100001", "A100002", "A100003", "A0100003", "notes" }) |name| {
+        try tmux.db.upsertSession(&db, "local", name, &session);
+    }
+    try tmux.db.upsertSession(&db, "devbox", "A100003", &session);
+    for ([_]struct { u64, i64 }{ .{ 100001, 10 }, .{ 100002, 195 } }) |saved| {
+        try ado.db.upsertTask(&db, &.{
+            .id = saved[0],
+            .title = &.{},
+            .state = .inprogress,
+            .iteration_path = &.{},
+            .project = &.{},
+            .url = &.{},
+            .azure_updated_at = &.{},
+            .local_updated_at = saved[1],
+        });
+    }
+
+    const ids = try ticketsToFetch(alloc, &db, 200, 20);
+    defer alloc.free(ids);
+    try std.testing.expectEqualSlices(i64, &.{ 100001, 100003 }, ids);
 }

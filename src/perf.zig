@@ -277,7 +277,7 @@ fn runCandidateBuild(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer
     const alloc = counter.allocator();
 
     const start = std.Io.Timestamp.now(io, .awake);
-    const result = try benchCandidateBuild(alloc, io, db, &hosts, iterations);
+    const result = try benchCandidateBuild(alloc, db, &hosts, iterations);
     const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
 
     try writeRow(out, .{
@@ -292,14 +292,13 @@ fn runCandidateBuild(backing: std.mem.Allocator, io: std.Io, out: *std.Io.Writer
 
 fn benchCandidateBuild(
     alloc: std.mem.Allocator,
-    io: std.Io,
     db: *sqlite.Db,
     hosts: []const Transport,
     iterations: usize,
 ) !usize {
     var total: usize = 0;
     for (0..iterations) |_| {
-        const cands = try candidates.buildCandidates(alloc, io, db, null, false, hosts);
+        const cands = try candidates.buildCandidates(alloc, db, false, hosts);
         total += cands.len;
         candidates.freeCandidates(alloc, cands);
     }

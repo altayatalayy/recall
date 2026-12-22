@@ -61,12 +61,6 @@ pub const Task = struct {
             std.mem.eql(u8, a.url, b.url) and
             std.mem.eql(u8, a.azure_updated_at, b.azure_updated_at);
     }
-
-    /// Closed tickets never change; open ones are refetched once their cached
-    /// copy is older than the TTL.
-    pub fn shouldRefetch(self: *const Task, now: i64, ttl_seconds: i64) bool {
-        return self.state != .closed and (now - self.local_updated_at) >= ttl_seconds;
-    }
 };
 
 /// A session named `A` + 6..8 digits maps to an Azure work item. Returns the
@@ -103,12 +97,4 @@ test "parseTicketId" {
     try std.testing.expectEqual(@as(?u64, null), parseTicketId("A12x456")); // non-digit
     try std.testing.expectEqual(@as(?u64, null), parseTicketId("project"));
     try std.testing.expectEqual(@as(?u64, null), parseTicketId(""));
-}
-
-test "shouldRefetch honours state and TTL" {
-    const open: Task = .{ .id = 1, .title = &.{}, .state = .inprogress, .iteration_path = &.{}, .project = &.{}, .url = &.{}, .azure_updated_at = &.{}, .local_updated_at = 100 };
-    const closed: Task = .{ .id = 2, .title = &.{}, .state = .closed, .iteration_path = &.{}, .project = &.{}, .url = &.{}, .azure_updated_at = &.{}, .local_updated_at = 100 };
-    try std.testing.expect(open.shouldRefetch(200, 50)); // open + stale
-    try std.testing.expect(!open.shouldRefetch(120, 50)); // open + fresh
-    try std.testing.expect(!closed.shouldRefetch(10_000, 50)); // closed never refetched
 }
