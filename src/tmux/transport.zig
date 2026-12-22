@@ -577,17 +577,12 @@ test "ssh bakes the mux ControlPath under mux_dir" {
     );
 }
 
-// The send-keys cwd payload is single-quoted for the pane shell; over ssh it gets
-// a second shell layer, so the whole payload is re-quoted as one element.
-test "ssh re-quotes a send-keys payload containing quotes" {
+test "ssh quotes the start directory as one argument" {
     const alloc = std.testing.allocator;
     const t: Transport = .{ .conn = .{ .ssh = .{ .target = "h" } } };
-    const payload = " cd '/it'\\''s here'; clear";
-    var cmd = try t.build(alloc, &.{ "send-keys", "-t", "s:0.0", payload, "C-m" }, false);
+    var cmd = try t.build(alloc, &.{ "new-window", "-c", "/it's here" }, false);
     defer cmd.deinit(alloc);
-    const want = try shellQuote(alloc, payload);
-    defer alloc.free(want);
-    try std.testing.expectEqualStrings(want, cmd.argv[cmd.argv.len - 2]);
+    try std.testing.expectEqualStrings("'/it'\\''s here'", cmd.argv[cmd.argv.len - 1]);
 }
 
 test "shellQuote wraps and escapes embedded quotes" {

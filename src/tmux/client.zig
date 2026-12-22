@@ -3,7 +3,6 @@ const model = @import("model.zig");
 const proc = @import("../common/proc.zig");
 const log = std.log;
 const Transport = @import("transport.zig").Transport;
-const shellQuote = @import("transport.zig").shellQuote;
 
 /// Hidden session the daemon control stream attaches to. Filtered out of every
 /// listing here, never shown to the user or persisted.
@@ -585,6 +584,20 @@ fn runTail(
     try runTmuxServerCmd(alloc, io, cmd.argv);
 }
 
+// Snapshot maps are unordered. tmux creates the lowest pane index first.
+fn firstIndex(map: anytype) !u32 {
+    var keys = map.keyIterator();
+    var first = (keys.next() orelse return error.EmptySnapshot).*;
+    while (keys.next()) |key| first = @min(first, key.*);
+    return first;
+}
+
+fn startDirectory(alloc: std.mem.Allocator, window: *const model.Window, index: u32) ![]u8 {
+    const pane = window.panes.getPtr(index) orelse return error.MissingPane;
+    // tmux expands -c as a format string even when passed as a single argument.
+    return std.mem.replaceOwned(u8, alloc, pane.cwd, "#", "##");
+}
+
 /// Recreate a session (windows, panes, layout, zoom, and each pane's cwd).
 /// The caller must ensure the session does not already exist.
 pub fn restoreSession(
@@ -594,7 +607,16 @@ pub fn restoreSession(
     name: []const u8,
     session: *const model.Session,
 ) !void {
-    try runTail(alloc, io, transport, &.{ "new-session", "-d", "-s", name });
+    const first = try firstIndex(&session.windows);
+    const initial = session.windows.getPtr(first).?;
+    const cwd = try startDirectory(alloc, initial, try firstIndex(&initial.panes));
+    defer alloc.free(cwd);
+    var cmd = try transport.build(alloc, &.{
+        "new-session", "-d", "-s", name, "-c", cwd, "-P", "-F", "#{window_index}",
+    }, false);
+    defer cmd.deinit(alloc);
+    const output = try runQuery(alloc, io, cmd.argv);
+    defer alloc.free(output);
     // From here on the session exists; if any step fails, don't leave a
     // half-built session behind for the next `select`/`list` to trip over.
     errdefer {
@@ -602,16 +624,15 @@ pub fn restoreSession(
         killSessionQuiet(alloc, io, transport, name);
     }
 
-    const win_count = session.windows.count();
-    const new_window_target = try exactCurrentWindowTarget(alloc, name);
-    defer alloc.free(new_window_target);
-    if (win_count > 1) {
-        for (0..win_count - 1) |_| try runTail(alloc, io, transport, &.{ "new-window", "-d", "-t", new_window_target });
+    // The original first window may have been closed without renumbering.
+    const created = try std.fmt.parseUnsigned(u32, std.mem.trim(u8, output, " \r\n"), 10);
+    if (created != first) {
+        const source = try exactWindowTarget(alloc, name, created);
+        defer alloc.free(source);
+        const target = try exactWindowTarget(alloc, name, first);
+        defer alloc.free(target);
+        try runTail(alloc, io, transport, &.{ "move-window", "-s", source, "-t", target });
     }
-
-    const active_window_target = try exactWindowTarget(alloc, name, session.active_window_index);
-    defer alloc.free(active_window_target);
-    try runTail(alloc, io, transport, &.{ "select-window", "-t", active_window_target });
 
     var win_it = session.windows.iterator();
     while (win_it.next()) |entry| {
@@ -621,14 +642,22 @@ pub fn restoreSession(
         const window_target = try exactWindowTarget(alloc, name, wi);
         defer alloc.free(window_target);
 
+        const base = try firstIndex(&window.panes);
+        if (wi != first) {
+            const dir = try startDirectory(alloc, window, base);
+            defer alloc.free(dir);
+            try runTail(alloc, io, transport, &.{
+                "new-window", "-d", "-t", window_target, "-c", dir,
+            });
+        }
         try runTail(alloc, io, transport, &.{ "rename-window", "-t", window_target, window.name });
 
-        const pane_count = window.panes.count();
-        if (pane_count > 1) {
-            for (0..pane_count - 1) |_| {
-                try runTail(alloc, io, transport, &.{ "split-window", "-t", window_target });
-                try runTail(alloc, io, transport, &.{ "select-layout", "-t", window_target, "tiled" });
-            }
+        // Each split makes the new pane active, so subsequent splits append in index order.
+        for (1..window.panes.count()) |offset| {
+            const dir = try startDirectory(alloc, window, base + @as(u32, @intCast(offset)));
+            defer alloc.free(dir);
+            try runTail(alloc, io, transport, &.{ "split-window", "-t", window_target, "-c", dir });
+            try runTail(alloc, io, transport, &.{ "select-layout", "-t", window_target, "tiled" });
         }
 
         try runTail(alloc, io, transport, &.{ "select-layout", "-t", window_target, window.layout });
@@ -640,20 +669,11 @@ pub fn restoreSession(
         if (window.is_zoomed) {
             try runTail(alloc, io, transport, &.{ "resize-pane", "-Z", "-t", active_pane_target });
         }
-
-        var pane_it = window.panes.iterator();
-        while (pane_it.next()) |pe| {
-            const pane_target = try exactPaneTarget(alloc, name, wi, pe.key_ptr.*);
-            defer alloc.free(pane_target);
-            // Inner single-quoting for the *pane's* shell; ssh adds a second layer
-            // for the remote login shell inside transport.build (see transport.zig).
-            const quoted_cwd = try shellQuote(alloc, pe.value_ptr.cwd);
-            defer alloc.free(quoted_cwd);
-            const cd_cmd = try std.fmt.allocPrint(alloc, " cd {s}; clear", .{quoted_cwd});
-            defer alloc.free(cd_cmd);
-            try runTail(alloc, io, transport, &.{ "send-keys", "-t", pane_target, cd_cmd, "C-m" });
-        }
     }
+
+    const active_window_target = try exactWindowTarget(alloc, name, session.active_window_index);
+    defer alloc.free(active_window_target);
+    try runTail(alloc, io, transport, &.{ "select-window", "-t", active_window_target });
 }
 
 const testutil = @import("testutil.zig");
@@ -816,22 +836,38 @@ test "discoverDetachSequence queries detach binding from tmux" {
     try std.testing.expectEqual(@as(u8, 'x'), seq.sequence_bytes[1]);
 }
 
-test "restoreSession recreates a killed session" {
+test "restoreSession starts each pane in its saved directory without shell input" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "it's #{session_name}");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const dir = try std.fs.path.join(alloc, &.{ root, "it's ##{session_name}" });
+    defer alloc.free(dir);
+
     var server: testutil.Server = undefined;
     server.init(alloc, io);
     defer server.stop();
     try server.start();
-    try server.run(&.{ "new-session", "-d", "-s", "work" });
+    // A non-interactive process cannot execute a typed cd.
+    try server.run(&.{ "set-option", "-g", "default-command", "sleep 60" });
+    try server.run(&.{ "set-option", "-g", "base-index", "1" });
+    try server.run(&.{ "set-window-option", "-g", "pane-base-index", "1" });
+    try server.run(&.{ "new-session", "-d", "-s", "work", "-c", "/" });
+    try server.run(&.{ "move-window", "-s", "work:1", "-t", "work:2" });
+    try server.run(&.{ "new-window", "-t", "work:4", "-c", "/tmp" });
+    try server.run(&.{ "split-window", "-t", "work:4", "-c", dir });
 
     var snapshot = try getSessions(alloc, io, &server.transport);
     defer snapshot.deinit(alloc);
 
+    const session = snapshot.sessions.getPtr("work").?;
     try server.run(&.{ "kill-session", "-t", "work" });
     try std.testing.expect(!try hasSession(alloc, io, &server.transport, "work"));
 
-    try restoreSession(alloc, io, &server.transport, "work", snapshot.sessions.getPtr("work").?);
+    try restoreSession(alloc, io, &server.transport, "work", session);
 
     var now = try getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);

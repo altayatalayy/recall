@@ -166,7 +166,7 @@ fn benchTransportBuild(alloc: std.mem.Allocator, iterations: usize) !usize {
         .conn = .{ .layered = .{ .layers = &layers, .server_opts = &.{ "-L", "recall" } } },
     };
     const tail = [_][]const u8{
-        "send-keys", "-t", "work:0.0", " cd '/tmp/has quote'\\''s'; clear", "C-m",
+        "split-window", "-t", "work:0.0", "-c", "/tmp/has quote's",
     };
 
     var checksum: usize = 0;
