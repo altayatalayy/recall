@@ -434,15 +434,26 @@ pub fn startServer(alloc: std.mem.Allocator, io: std.Io, transport: *const Trans
     try runTail(alloc, io, transport, &.{ "start-server", ";", "set-option", "-s", "exit-empty", "off" });
 }
 
-pub fn hasSession(
+pub const SessionStatus = union(enum) {
+    missing,
+    live,
+    incomplete: u32,
+};
+
+fn parseSessionId(raw: []const u8) !u32 {
+    if (raw.len < 2 or raw[0] != '$') return error.BadTmuxOutput;
+    return std.fmt.parseUnsigned(u32, raw[1..], 10);
+}
+
+pub fn sessionStatus(
     alloc: std.mem.Allocator,
     io: std.Io,
     transport: *const Transport,
     name: []const u8,
-) !bool {
+) !SessionStatus {
     // has-session returns 1 for both a missing session and a broken connection.
     var cmd = try transport.build(alloc, &.{
-        "list-sessions", "-F", restoring ++ "#{session_name}",
+        "list-sessions", "-F", "#{?" ++ restoring ++ ",#{session_id},-} #{session_name}",
     }, false);
     defer cmd.deinit(alloc);
 
@@ -465,11 +476,13 @@ pub fn hasSession(
 
     var names = std.mem.tokenizeScalar(u8, res.stdout, '\n');
     while (names.next()) |session| {
-        if (!std.mem.eql(u8, session[1..], name)) continue;
-        if (session[0] == '1') return error.RestoreInProgress;
-        return true;
+        var fields = std.mem.splitScalar(u8, session, ' ');
+        const id = fields.first();
+        if (!std.mem.eql(u8, fields.rest(), name)) continue;
+        if (std.mem.eql(u8, id, "-")) return .live;
+        return .{ .incomplete = try parseSessionId(id) };
     }
-    return false;
+    return .missing;
 }
 
 /// A client cannot talk to a server of another tmux version. Name the client so the
@@ -530,20 +543,31 @@ pub fn spawnAttach(
     return std.process.spawn(io, .{ .argv = cmd.argv });
 }
 
-/// Best-effort `kill-session`; swallows all errors. Used to clean up a session
-/// we created but could not finish building.
-fn killSessionQuiet(
+/// Only discard a detached, still-marked session. The nested command needs
+/// its own explicit target because it does not inherit if-shell's target.
+pub fn discardIncomplete(
     alloc: std.mem.Allocator,
     io: std.Io,
     transport: *const Transport,
-    name: []const u8,
-) void {
-    const target = exactSessionTarget(alloc, name) catch return;
-    defer alloc.free(target);
-    var cmd = transport.build(alloc, &.{ "kill-session", "-t", target }, false) catch return;
+    id: u32,
+) !void {
+    var target_buf: [16]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "${d}:", .{id});
+    var command_buf: [40]u8 = undefined;
+    const command = try std.fmt.bufPrint(&command_buf, "kill-session -t '${d}'", .{id});
+    var cmd = try transport.build(alloc, &.{
+        "if-shell",
+        "-F",
+        "-t",
+        target,
+        "#{&&:" ++ restoring ++ ",#{==:#{session_attached},0}}",
+        command,
+        "display-message -p busy",
+    }, false);
     defer cmd.deinit(alloc);
-    var res = proc.runStatus(alloc, io, cmd.argv) catch return;
-    res.deinit(alloc);
+    const result = try runQuery(alloc, io, cmd.argv);
+    defer alloc.free(result);
+    if (result.len != 0) return error.SessionInUse;
 }
 
 /// Run one tmux subcommand (`tail`) on `transport`. Restore builds each command
@@ -599,20 +623,19 @@ pub fn restoreSession(
         restore_marker ++ "=1",
         "-P",
         "-F",
-        "#{window_index}",
+        "#{session_id} #{window_index}",
     }, false);
     defer cmd.deinit(alloc);
     const output = try runQuery(alloc, io, cmd.argv);
     defer alloc.free(output);
-    // From here on the session exists; if any step fails, don't leave a
-    // half-built session behind for the next `select`/`list` to trip over.
-    errdefer {
-        log.warn("restore: '{s}' failed mid-build, removing partial session", .{name});
-        killSessionQuiet(alloc, io, transport, name);
-    }
+    var fields = std.mem.tokenizeAny(u8, output, " \r\n");
+    const id = try parseSessionId(fields.next() orelse return error.BadTmuxOutput);
+    errdefer discardIncomplete(alloc, io, transport, id) catch |err|
+        log.warn("cannot clean up unfinished restore of '{s}': {}", .{ name, err });
 
     // The original first window may have been closed without renumbering.
-    const created = try std.fmt.parseUnsigned(u32, std.mem.trim(u8, output, " \r\n"), 10);
+    const index = fields.next() orelse return error.BadTmuxOutput;
+    const created = try std.fmt.parseUnsigned(u32, index, 10);
     if (created != first) {
         const source = try exactWindowTarget(alloc, name, created);
         defer alloc.free(source);
@@ -726,7 +749,7 @@ test "session lookup distinguishes an absent server from a failed connection" {
     try std.testing.expectEqual(error.CommandFailed, sessionQueryError("error connecting to /tmp/socket (Permission denied)"));
 }
 
-test "hasSession requires an exact session name" {
+test "sessionStatus requires an exact session name" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var server: testutil.Server = undefined;
@@ -735,11 +758,28 @@ test "hasSession requires an exact session name" {
     try server.start();
     try server.run(&.{ "new-session", "-d", "-s", "recall-long" });
 
-    try std.testing.expect(try hasSession(alloc, io, &server.transport, "recall-long"));
-    try std.testing.expect(!try hasSession(alloc, io, &server.transport, "recall"));
+    try std.testing.expect(try sessionStatus(alloc, io, &server.transport, "recall-long") == .live);
+    try std.testing.expect(try sessionStatus(alloc, io, &server.transport, "recall") == .missing);
 
     try server.run(&.{ "new-session", "-d", "-s", "recall" });
-    try std.testing.expect(try hasSession(alloc, io, &server.transport, "recall"));
+    try std.testing.expect(try sessionStatus(alloc, io, &server.transport, "recall") == .live);
+}
+
+test "cleanup rechecks the marker before removing a session" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var server: testutil.Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "my work", "-e", "RECALL_RESTORING=1" });
+    const status = try sessionStatus(alloc, io, &server.transport, "my work");
+    try server.run(&.{ "set-environment", "-u", "-t", "=my work", restore_marker });
+    try std.testing.expectError(
+        error.SessionInUse,
+        discardIncomplete(alloc, io, &server.transport, status.incomplete),
+    );
+    try std.testing.expect(try sessionStatus(alloc, io, &server.transport, "my work") == .live);
 }
 
 test "parseClientSessions returns user clients only" {
@@ -848,7 +888,7 @@ test "restoreSession starts each pane in its saved directory without shell input
 
     const session = snapshot.sessions.getPtr("work").?;
     try server.run(&.{ "kill-session", "-t", "work" });
-    try std.testing.expect(!try hasSession(alloc, io, &server.transport, "work"));
+    try std.testing.expect(try sessionStatus(alloc, io, &server.transport, "work") == .missing);
 
     try restoreSession(alloc, io, &server.transport, "work", session);
 

@@ -56,6 +56,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     defer alloc.free(ado_cfg_path);
     if (command == .tickets) return refreshTickets(alloc, io, db, ado_cfg_path);
 
+    // Terminals sharing an archive can have different XDG_RUNTIME_DIR settings.
+    const archive_dir = std.fs.path.dirname(db_path).?;
     const inside_tmux = env.get("TMUX") != null;
     const local = tmux.Transport.local;
     const term_id = if (command == .select) blk: {
@@ -69,7 +71,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     defer if (term_id) |id| alloc.free(id);
     if (command == .select) {
         if (command.select.name) |name|
-            return jumpTo(alloc, io, db, &local, name, inside_tmux, term_id.?);
+            return jumpTo(alloc, io, db, archive_dir, &local, name, inside_tmux, term_id.?);
     }
 
     const mux_dir = try paths.runtimeMuxDir(alloc, io, env);
@@ -108,7 +110,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *std.Io.Writer) 
     else
         fallback orelse return;
     const host = hosts.get(target.host) orelse &local;
-    try jumpTo(alloc, io, db, host, target.session, inside_tmux, term_id.?);
+    try jumpTo(alloc, io, db, archive_dir, host, target.session, inside_tmux, term_id.?);
 }
 
 fn refreshTickets(
@@ -207,14 +209,11 @@ fn readTerminalId(alloc: std.mem.Allocator) ![]u8 {
     return alloc.dupe(u8, path);
 }
 
-/// Jump to `name` on `host`: attach if live, restore-then-attach if archived,
-/// else report it is missing. Live sessions are never clobbered. When already
-/// inside the local tmux this `switch-client`s; otherwise it attaches a fresh
-/// foreground client and blocks until the user detaches.
 fn jumpTo(
     alloc: std.mem.Allocator,
     io: std.Io,
     db: *sqlite.Db,
+    archive_dir: []const u8,
     host: *const tmux.Transport,
     name: []const u8,
     inside_tmux: bool,
@@ -224,29 +223,53 @@ fn jumpTo(
     // always attach a fresh client instead.
     const here = inside_tmux and host.kind() == .local;
 
-    const live = tmux.client.hasSession(alloc, io, host, name) catch |err| {
-        if (err == error.RestoreInProgress) {
-            log.err(
-                "restore of '{s}' is unfinished. If interrupted, inspect and close " ++
-                    "the partial tmux session before retrying",
-                .{name},
-            );
+    ensureSession(alloc, io, db, archive_dir, host, name) catch |err| {
+        switch (err) {
+            error.RestoreInProgress => log.err("another restore is running. Retry shortly", .{}),
+            error.SessionInUse => log.err("session '{s}' is in use. Inspect it in tmux", .{name}),
+            error.SessionNotFound => log.err("no such session: {s}", .{name}),
+            error.NoTmuxServer => log.err("no tmux server on {s}. Check recall-daemon", .{host.alias}),
+            else => {},
         }
-        if (err == error.NoTmuxServer) log.err("no tmux server on {s}. Check recall-daemon", .{host.alias});
         return err;
     };
-    if (live) {
-        log.info("select: '{s}' on {s} is live, attaching", .{ name, host.alias });
-    } else if (try tmux.db.loadSession(alloc, db, host.id, name)) |loaded| {
-        var session = loaded;
-        defer session.deinit(alloc);
-        log.info("select: restoring archived '{s}' on {s}", .{ name, host.alias });
-        try tmux.client.restoreSession(alloc, io, host, name, &session);
-    } else {
-        log.err("select: no such session: {s}", .{name});
-        return error.SessionNotFound;
-    }
     try managedAttach(alloc, io, db, host, name, here, term_id);
+}
+
+fn ensureSession(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    db: *sqlite.Db,
+    archive_dir: []const u8,
+    host: *const tmux.Transport,
+    name: []const u8,
+) !void {
+    if (try tmux.client.sessionStatus(alloc, io, host, name) == .live) return;
+
+    // Keep the inode stable. Closing the descriptor releases flock, even after a crash.
+    const path = try std.fs.path.join(alloc, &.{ archive_dir, "restore.lock" });
+    defer alloc.free(path);
+    const lock = std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return error.RestoreInProgress,
+        else => return err,
+    };
+    defer lock.close(io);
+
+    // Another process may have finished between the first lookup and flock.
+    const status = try tmux.client.sessionStatus(alloc, io, host, name);
+    if (status == .live) return;
+    var archive = try tmux.db.loadSession(alloc, db, host.id, name) orelse
+        return error.SessionNotFound;
+    defer archive.deinit(alloc);
+    if (status == .incomplete) {
+        try tmux.client.discardIncomplete(alloc, io, host, status.incomplete);
+    }
+    log.info("select: restoring archived '{s}' on {s}", .{ name, host.alias });
+    try tmux.client.restoreSession(alloc, io, host, name, &archive);
 }
 
 fn cacheDetachSequence(
@@ -322,4 +345,38 @@ test "hotkey command erase sequence clears the submitted shell line" {
         "\r\x1b[1A\x1b[2K\x1b[1A\x1b[2K",
         hotkeyCommandEraseSequence(true),
     );
+}
+
+test "a busy restore lock blocks recovery but never blocks live sessions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+    var db = try state_db.openState(":memory:");
+    defer db.deinit();
+    var server: @import("tmux/testutil.zig").Server = undefined;
+    server.init(alloc, io);
+    defer server.stop();
+    try server.start();
+    const host = &server.transport;
+    try server.run(&.{ "new-session", "-d", "-s", "work", "-e", "RECALL_RESTORING=1" });
+    try server.run(&.{ "new-session", "-d", "-s", "other" });
+    {
+        const lock = try tmp.dir.createFile(io, "restore.lock", .{ .lock = .exclusive });
+        defer lock.close(io);
+        try std.testing.expectError(
+            error.RestoreInProgress,
+            ensureSession(alloc, io, &db, dir, host, "work"),
+        );
+        try ensureSession(alloc, io, &db, dir, host, "other");
+    }
+
+    // A marker without a matching archive isn't enough to discard a session.
+    try std.testing.expectError(
+        error.SessionNotFound,
+        ensureSession(alloc, io, &db, dir, host, "work"),
+    );
+    try std.testing.expect(try tmux.client.sessionStatus(alloc, io, host, "work") == .incomplete);
 }

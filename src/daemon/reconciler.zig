@@ -291,7 +291,7 @@ test "integration: a session survives reconcile -> DB -> restore" {
     try rec.reconcile();
 
     try server.run(&.{ "kill-session", "-t", "proj" });
-    try std.testing.expect(!try client.hasSession(alloc, io, &server.transport, "proj"));
+    try std.testing.expect(try client.sessionStatus(alloc, io, &server.transport, "proj") == .missing);
 
     var loaded = (try db.loadSession(alloc, database, "test", "proj")) orelse return error.TestUnexpectedResult;
     defer loaded.deinit(alloc);
@@ -323,7 +323,7 @@ test "an interrupted restore cannot replace the archive or block other sessions"
     try server.run(&.{ "new-session", "-d", "-s", "other" });
     try server.run(&.{ "set-option", "-t", "other", "prefix", "C-a" });
     try rec.reconcile();
-    try std.testing.expectError(error.RestoreInProgress, client.hasSession(alloc, io, &server.transport, "work"));
+    try std.testing.expect(try client.sessionStatus(alloc, io, &server.transport, "work") == .incomplete);
     var seq = (try db.loadRuntimeDetachSequence(alloc, &database, "test", "other")).?;
     defer seq.deinit(alloc);
     try std.testing.expectEqualStrings("C-a", seq.prefix_key);
@@ -334,7 +334,7 @@ test "an interrupted restore cannot replace the archive or block other sessions"
     defer archived.deinit(alloc);
     try std.testing.expectEqual(2, archived.windows.count());
     try client.restoreSession(alloc, io, &server.transport, "work", &archived);
-    try std.testing.expect(try client.hasSession(alloc, io, &server.transport, "work"));
+    try std.testing.expect(try client.sessionStatus(alloc, io, &server.transport, "work") == .live);
     try server.run(&.{ "new-window", "-t", "work" });
     try rec.reconcile();
     var saved = (try db.loadSession(alloc, &database, "test", "work")).?;

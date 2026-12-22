@@ -10,9 +10,13 @@ polls. Closing a session keeps its most recent snapshot. Restoring it opens new
 shells in the saved directories and preserves manual window names. Automatically
 named windows follow the running command.
 
-Recall skips unfinished restores when saving snapshots. If a restore is interrupted
-and leaves a partial session, inspect it in tmux. Once you have saved any work,
-close that session and select the archive again.
+If a restore is interrupted, select the archive again. Recall discards the
+unfinished session and retries from the saved snapshot. It leaves attached
+sessions alone. Save any work in a partial session before detaching from it.
+
+Recall allows one restore at a time per local database. You can still attach
+to live sessions during a restore. The empty `restore.lock` file beside `recall.db`
+stays in place. Linux releases the lock automatically when Recall exits.
 
 ## Build and install
 

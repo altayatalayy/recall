@@ -479,11 +479,21 @@ test_archived_restore() {
     fail "archived session is still live"
   fi
 
+  # Simulate an interrupted restore. Re-selecting must replace only this session.
+  local partial
+  partial=$(tmux -L recall-e2e-a new-session -d -s recall -e RECALL_RESTORING=1 \
+    -P -F '#{session_id}') || fail "cannot create partial session"
+
   # A restored session must be switchable before the next snapshot.
   sqlite3 -cmd '.timeout 1000' "$db_path" \
     "DELETE FROM runtime_detach_sequence WHERE host_id='local-a' AND session_id='recall';" \
     || fail "cannot clear old detach binding"
   expect -f /etc/recall/attach.expect local-a recall-e2e-a recall || fail "restore failed"
+  local restored
+  restored=$(tmux -L recall-e2e-a display-message -p -t '=recall:' '#{session_id}') \
+    || fail "missing restored session"
+  [[ -n $restored && $restored != "$partial" ]] || fail "attached to the partial session"
+  tmux -L recall-e2e-a has-session -t '=recall-long' || fail "lost similarly named session"
 }
 
 test_attach_flows() {
