@@ -612,7 +612,7 @@ fn firstIndex(map: anytype) !u32 {
     return first;
 }
 
-/// tmux expands -c as a format string even when passed as a single argument.
+/// tmux expands names and -c directories as format strings, which can also run commands.
 fn literal(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     return std.mem.replaceOwned(u8, alloc, text, "#", "##");
 }
@@ -637,7 +637,6 @@ pub fn restoreSession(
     defer alloc.free(cwd);
     const base_directory = if (session.directory) |path| try literal(alloc, path) else null;
     defer if (base_directory) |path| alloc.free(path);
-    // tmux expands both -s and -c as format strings.
     const session_name = try literal(alloc, name);
     defer alloc.free(session_name);
     var cmd = try transport.build(alloc, &.{
@@ -697,8 +696,10 @@ pub fn restoreSession(
         }
         // rename-window disables automatic naming for the window.
         if (!window.automatic_rename) {
+            const window_name = try literal(alloc, window.name);
+            defer alloc.free(window_name);
             try runTail(alloc, io, transport, &.{
-                "rename-window", "-t", window_target, window.name,
+                "rename-window", "-t", window_target, window_name,
             });
         }
 
@@ -932,13 +933,14 @@ test "restoreSession starts each pane in its saved directory without shell input
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
 }
 
-test "restoreSession treats session names as literal text" {
+test "restoreSession treats session and window names as literal text" {
     const alloc = std.testing.allocator;
     var server: testutil.Server = undefined;
     server.init(alloc, std.testing.io);
     defer server.stop();
     try server.start();
     try server.run(&.{ "new-session", "-d", "-s", "build-##{pid}" });
+    try server.run(&.{ "rename-window", "-t", "=build-#{pid}:0", "log-##{pid}" });
 
     const name = "build-#{pid}";
     var snapshot = try getSessions(alloc, std.testing.io, &server.transport);
@@ -946,7 +948,10 @@ test "restoreSession treats session names as literal text" {
     const session = snapshot.sessions.getPtr(name) orelse return error.MissingSession;
     try server.run(&.{ "kill-session", "-t", "=build-#{pid}" });
     try restoreSession(alloc, std.testing.io, &server.transport, name, session);
-    try std.testing.expect(try sessionStatus(alloc, std.testing.io, &server.transport, name) == .live);
+    var restored = try getSessions(alloc, std.testing.io, &server.transport);
+    defer restored.deinit(alloc);
+    const window = restored.sessions.getPtr(name).?.windows.getPtr(0).?;
+    try std.testing.expectEqualStrings("log-#{pid}", window.name);
 }
 
 test "restoreSession keeps a base directory that differs from the first pane" {
