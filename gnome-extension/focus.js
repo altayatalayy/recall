@@ -1,5 +1,3 @@
-import Gio from "gi://Gio";
-
 const IFACE = `
 <node>
   <interface name="org.recall.Focus">
@@ -10,7 +8,7 @@ const IFACE = `
   </interface>
 </node>`;
 
-export default class RecallFocusExtension {
+class RecallFocus {
   enable() {
     if (this._impl) return;
 
@@ -45,12 +43,7 @@ export default class RecallFocusExtension {
 
     const pid = win.get_pid();
 
-    const wmClass =
-      win.get_wm_class?.() ||
-      win.get_gtk_application_id?.() ||
-      win.get_sandboxed_app_id?.() ||
-      "";
-
-    return [pid > 0 ? pid >>> 0 : 0, wmClass];
+    const wmClass = win.get_wm_class() || win.get_gtk_application_id() || "";
+    return [pid > 0 ? pid : 0, wmClass];
   }
 }

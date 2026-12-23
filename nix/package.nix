@@ -13,6 +13,20 @@ let
     ];
   };
 
+  extension =
+    loader: versions:
+    let
+      metadata = builtins.fromJSON (builtins.readFile ../gnome-extension/metadata.json);
+    in
+    pkgs.linkFarm "recall-focus" {
+      "gnome-shell/extensions/${metadata.uuid}/extension.js" = pkgs.writeText "extension.js" (
+        builtins.readFile loader + "\n" + builtins.readFile ../gnome-extension/focus.js
+      );
+      "gnome-shell/extensions/${metadata.uuid}/metadata.json" = pkgs.writeText "metadata.json" (
+        builtins.toJSON (metadata // { shell-version = versions; })
+      );
+    };
+
   deps =
     pkgs.runCommand "recall-deps"
       {
@@ -67,8 +81,19 @@ pkgs.stdenv.mkDerivation {
       substitute "$unit" "$units/$(basename "$unit")" --subst-var out
     done
 
-    mkdir --parents "$out/share/gnome-shell"
-    cp --recursive ${../gnome-extension} "$out/share/gnome-shell/extensions"
+    mkdir --parents "$out/share/recall/legacy"
+    cp -rL ${
+      extension ../gnome-extension/modern.js [
+        "46"
+        "50"
+      ]
+    }/gnome-shell "$out/share/"
+    cp -rL ${
+      extension ../gnome-extension/legacy.js [
+        "3.36"
+        "42"
+      ]
+    }/gnome-shell "$out/share/recall/legacy/"
   '';
 
   meta.mainProgram = "recall";

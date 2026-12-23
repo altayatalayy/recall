@@ -22,8 +22,11 @@ stays in place. Linux releases the lock automatically when Recall exits.
 
 ## Build and install
 
-Install tmux first. On x86-64 Linux with Nix flakes, a systemd user session and
-`sudo`, run this from the repository root outside the development shell.
+Install a current tmux first. Ubuntu 20.04 ships tmux 3.0a, which lacks
+`list-panes -f`. Workbench supplies tmux through Nix.
+
+On x86-64 Linux with Nix flakes, a systemd user session and `sudo`, run this
+from the repository root outside the development shell.
 
 ```sh
 nix run .#install
@@ -34,6 +37,12 @@ ticket timer. The installer uses `sudo` to grant `CAP_SYS_PTRACE` to the hotkey
 helper. On GNOME, the installer uses `gjs` to enable **Recall Focus**. Sign out and
 back in to load the extension. If `gjs` is missing, enable Recall Focus
 manually in GNOME Extensions.
+
+Recall Focus targets GNOME Shell 3.36, 42, 46 and 50. Rerun the installer
+after a GNOME upgrade. The detached hotkey requires `pidfd_getfd` (Linux 5.6+
+upstream). On Ubuntu 20.04 use the 5.15 HWE kernel and an Xorg session.
+GNOME 3.36 can return no PID for a focused Wayland terminal. The installer
+leaves your kernel alone. You can use `recall select` without GNOME or the hotkey.
 
 Recall runs the first `tmux` on PATH unless a host sets its `tmux` path. The
 daemon uses the PATH of your systemd user session, so set it in

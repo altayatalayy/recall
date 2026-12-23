@@ -99,13 +99,23 @@ for unit in recall-daemon.service recall-tickets.service recall-tickets.timer; d
 done
 
 if command -v gjs >/dev/null; then
-    gjs --module "$RECALL_SETTINGS" "$RECALL_ACTION" || fail "Cannot configure Recall Focus"
+    gjs "$RECALL_SETTINGS" "$RECALL_ACTION" || fail "Cannot configure Recall Focus"
 elif [[ $RECALL_ACTION == install ]]; then
     echo "warning: Install gjs or enable Recall Focus manually after signing in." >&2
 fi
 
+share="$profile/share"
+if [[ $RECALL_ACTION == install ]] && command -v gnome-shell >/dev/null; then
+    version=$(LC_ALL=C gnome-shell --version) || fail "Cannot identify GNOME Shell"
+    case $version in
+        "GNOME Shell 3.36."* | "GNOME Shell 42."* | "GNOME Shell 42") share+=/recall/legacy ;;
+    esac
+fi
 for file in extension.js metadata.json; do
-    manage_link "$profile/share/$extension/$file" "$extension_dir/$file"
+    manage_link "$share/$extension/$file" "$extension_dir/$file"
+    if [[ $RECALL_ACTION == uninstall ]]; then
+        manage_link "$share/recall/legacy/$extension/$file" "$extension_dir/$file"
+    fi
 done
 
 systemctl --user daemon-reload || fail "Cannot reload systemd user units"
