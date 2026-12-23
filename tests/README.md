@@ -44,8 +44,9 @@ Each test boots a disposable overlay with external networking restricted.
 It reads the host Nix store through a read-only mount and uses the dev shell's
 tmux. It installs Recall twice, reboots and checks that the daemon, timer and
 archived session survive. GNOME Shell runs on X11 with the HWE kernel on
-20.04 and on Wayland on later releases. The test verifies the focused terminal's
-PID, launches the hotkey and waits for the archive to appear in the picker.
+20.04, on both X11 and Wayland on 22.04, and on Wayland on 24.04 and 26.04.
+For each session type the test verifies the focused terminal's PID, launches
+the hotkey and waits for the archive to appear in the picker.
 Uninstall must remove the extension and leave the database in place.
 
 ## E2E State

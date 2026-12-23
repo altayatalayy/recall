@@ -8,7 +8,8 @@ cd "$HOME"
 export PATH="$HOME/.local/bin:${nix_bin:?}:$PATH"
 export NIX_CONFIG='substituters ='
 uname -r
-gnome-shell --version
+shell_version=$(gnome-shell --version)
+echo "$shell_version"
 if [[ ! -e /installed ]]; then
     mkdir -p /nix/var/nix .config/recall
     nix-store --load-db </repo/db
@@ -24,7 +25,20 @@ systemctl --user is-active recall-daemon.service
 systemctl --user is-active recall-tickets.timer
 [[ -e /installed ]] || exit 0
 
-timeout 90 bash /repo/desktop.sh
+case $shell_version in
+"GNOME Shell 3.36"*)
+    [[ $(uname -r) == 5.15.* ]]
+    # Shell 3.36 can return no PID for a native Wayland window.
+    sessions=(x11)
+    ;;
+"GNOME Shell 42"*) sessions=(x11 wayland) ;;
+*) sessions=(wayland) ;;
+esac
+for session in "${sessions[@]}"; do
+    echo "Testing Recall Focus on $session"
+    timeout 90 bash /repo/desktop.sh "$session"
+done
+
 "${uninstall:?}/bin/recall-uninstall"
 [[ ! -e .local/bin/recall && ! -e .local/bin/recall-hotkey ]]
 [[ ! -e .local/share/gnome-shell/extensions/recall-focus@recall.local ]]

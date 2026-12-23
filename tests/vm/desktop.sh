@@ -4,10 +4,8 @@ set -euo pipefail
 export LIBGL_ALWAYS_SOFTWARE=1
 gsettings set org.gnome.desktop.interface enable-animations false
 
-# GNOME 3.36 does not report the PID of native Wayland windows.
-if [[ $(gnome-shell --version) == "GNOME Shell 3.36"* ]]; then
-    [[ $(uname -r) == 5.15.* ]]
-    [[ -n ${DISPLAY-} ]] || exec xvfb-run -a bash /repo/desktop.sh
+if [[ "$1" == x11 ]]; then
+    [[ -n ${DISPLAY-} ]] || exec xvfb-run -a bash /repo/desktop.sh x11
     export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11
     gnome-shell --x11 &
 else
@@ -17,12 +15,12 @@ else
     export GDK_BACKEND=wayland WAYLAND_DISPLAY=wayland-0
 fi
 shell=$!
-trap 'kill "$shell" 2>/dev/null || true' EXIT
+trap 'kill "$shell" 2>/dev/null || true; wait "$shell" || true' EXIT
 gdbus wait --session --timeout 45 org.recall.Focus
 
 # Wait for the startup overview before dismissing it. Otherwise Shell 42
 # can steal focus from the first window.
-if [[ $XDG_SESSION_TYPE == wayland ]]; then
+if [[ $(gnome-shell --version) != "GNOME Shell 3.36"* ]]; then
     overview() {
         gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
             --method "org.freedesktop.DBus.Properties.$1" org.gnome.Shell OverviewActive "${@:2}"
