@@ -153,3 +153,17 @@ test "columns are capped at their per-mode maximums" {
     try std.testing.expectEqual(@as(usize, 44), l.session_width); // wide session_max
     try std.testing.expectEqual(@as(usize, 52), l.task_width); // wide task_max
 }
+
+test "long columns fit at every layout transition" {
+    for (48..201) |cols| {
+        const l = compute(.{ .cols = @intCast(cols), .rows = 24 }, 300, 300, 300);
+        const gaps: usize = switch (l.mode) {
+            .too_small => return error.UnexpectedLayout,
+            .compact => 0,
+            .wide => 2,
+            else => 1,
+        };
+        const used = prefix_cols + l.host_width + l.session_width + l.task_width + gaps * gap_cols;
+        try std.testing.expect(used <= cols);
+    }
+}

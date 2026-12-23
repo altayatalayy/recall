@@ -11,9 +11,9 @@ pub const State = struct {
     shown: []usize = &.{},
     nav: tui.list.Nav = .{},
     size: tui.tty.Size,
-    host_width: usize,
-    session_width: usize,
-    task_width: usize,
+    host_width: usize = "HOST".len,
+    session_width: usize = "SESSION".len,
+    task_width: usize = "TASK".len,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -24,10 +24,13 @@ pub const State = struct {
             .alloc = alloc,
             .cands = cands,
             .size = size,
-            .host_width = measureHostWidth(cands),
-            .session_width = measureSessionWidth(cands),
-            .task_width = measureTaskWidth(cands),
         };
+        for (cands) |cand| {
+            self.host_width = @max(self.host_width, cand.host_alias.len);
+            const name: []const u8 = cand.name orelse candidates.placeholder_name;
+            self.session_width = @max(self.session_width, name.len);
+            if (cand.task) |task| self.task_width = @max(self.task_width, task.title.len);
+        }
         try self.refilter();
         return self;
     }
@@ -52,29 +55,6 @@ pub const State = struct {
         return cand;
     }
 };
-
-fn measureHostWidth(cands: []const candidates.Candidate) usize {
-    var width: usize = "HOST".len;
-    for (cands) |cand| width = @max(width, cand.host_alias.len);
-    return width;
-}
-
-fn measureSessionWidth(cands: []const candidates.Candidate) usize {
-    var width: usize = "SESSION".len;
-    for (cands) |cand| {
-        const len = if (cand.name) |name| name.len else candidates.placeholder_name.len;
-        width = @max(width, len);
-    }
-    return width;
-}
-
-fn measureTaskWidth(cands: []const candidates.Candidate) usize {
-    var width: usize = "TASK".len;
-    for (cands) |cand| if (cand.task) |task| {
-        width = @max(width, task.title.len);
-    };
-    return width;
-}
 
 fn staticCand(host: []const u8, name: ?[]const u8) candidates.Candidate {
     return .{

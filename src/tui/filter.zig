@@ -77,27 +77,12 @@ fn candidateTextLower(
     const name = cand.name orelse "";
     // ADO ticket titles are searchable too, appended after the session name.
     const title = if (cand.task) |t| t.title else "";
-    const title_len = if (title.len > 0) 1 + title.len else 0;
-    const len = cand.host_alias.len + 1 + name.len + title_len;
-    if (len > fzy.max_len) return null;
-
-    var i: usize = 0;
-    @memcpy(buf[i .. i + cand.host_alias.len], cand.host_alias);
-    i += cand.host_alias.len;
-    buf[i] = ' ';
-    i += 1;
-    @memcpy(buf[i .. i + name.len], name);
-    i += name.len;
-    if (title.len > 0) {
-        buf[i] = ' ';
-        i += 1;
-        @memcpy(buf[i .. i + title.len], title);
-        i += title.len;
-    }
-    buf[len] = 0;
-
-    for (buf[0..len]) |*ch| ch.* = std.ascii.toLower(ch.*);
-    return buf[0..len :0];
+    const text = std.fmt.bufPrint(buf, "{s} {s}{s}{s}", .{
+        cand.host_alias, name, if (title.len > 0) " " else "", title,
+    }) catch return null;
+    for (text) |*ch| ch.* = std.ascii.toLower(ch.*);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
 }
 
 pub fn taskOffset(cand: candidates.Candidate) usize {
