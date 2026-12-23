@@ -1,0 +1,12 @@
+version: 2
+ethernets:
+  uplink:
+    match:
+      name: "e*"
+    optional: true
+    addresses: [10.0.2.15/24]
+    routes:
+      - to: default
+        via: 10.0.2.2
+    nameservers:
+      addresses: [10.0.2.3]

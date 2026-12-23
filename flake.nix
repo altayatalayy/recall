@@ -56,6 +56,30 @@
       packages.${system} = packages;
       checks.${system} = packages;
 
+      apps.${system}.test-vm = {
+        type = "app";
+        meta.description = "Exercise Recall in a disposable Ubuntu GNOME desktop";
+        program = pkgs.lib.getExe (
+          pkgs.writeShellApplication {
+            name = "recall-test-vm";
+            runtimeInputs = with pkgs; [
+              cloud-utils
+              coreutils
+              curl
+              findutils
+              gnugrep
+              qemu_kvm
+            ];
+            runtimeEnv = {
+              inherit (packages) install uninstall;
+              vm_dir = ./tests/vm;
+              tmux = pkgs.lib.getExe pkgs.tmux;
+            };
+            text = builtins.readFile ./tests/vm/run.sh;
+          }
+        );
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         shellHook = ''
           export LANG="''${LANG:-C.UTF-8}"

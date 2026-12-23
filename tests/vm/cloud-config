@@ -1,0 +1,7 @@
+#cloud-config
+bootcmd:
+  - mkdir -p /repo
+  - mount -t 9p -o trans=virtio,version=9p2000.L,ro repo /repo
+  - systemctl mask --runtime snapd.service snapd.socket snapd.seeded.service
+  - systemd-run --no-block --property=After=cloud-config.service
+    --property=StandardOutput=journal+console /bin/bash /repo/boot.sh
