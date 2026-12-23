@@ -637,11 +637,14 @@ pub fn restoreSession(
     defer alloc.free(cwd);
     const base_directory = if (session.directory) |path| try literal(alloc, path) else null;
     defer if (base_directory) |path| alloc.free(path);
+    // tmux expands both -s and -c as format strings.
+    const session_name = try literal(alloc, name);
+    defer alloc.free(session_name);
     var cmd = try transport.build(alloc, &.{
         "new-session",
         "-d",
         "-s",
-        name,
+        session_name,
         "-c",
         base_directory orelse cwd,
         "-e",
@@ -927,6 +930,23 @@ test "restoreSession starts each pane in its saved directory without shell input
     var now = try getSessions(alloc, io, &server.transport);
     defer now.deinit(alloc);
     try std.testing.expect(model.TmuxState.eql(&snapshot, &now));
+}
+
+test "restoreSession treats session names as literal text" {
+    const alloc = std.testing.allocator;
+    var server: testutil.Server = undefined;
+    server.init(alloc, std.testing.io);
+    defer server.stop();
+    try server.start();
+    try server.run(&.{ "new-session", "-d", "-s", "build-##{pid}" });
+
+    const name = "build-#{pid}";
+    var snapshot = try getSessions(alloc, std.testing.io, &server.transport);
+    defer snapshot.deinit(alloc);
+    const session = snapshot.sessions.getPtr(name) orelse return error.MissingSession;
+    try server.run(&.{ "kill-session", "-t", "=build-#{pid}" });
+    try restoreSession(alloc, std.testing.io, &server.transport, name, session);
+    try std.testing.expect(try sessionStatus(alloc, std.testing.io, &server.transport, name) == .live);
 }
 
 test "restoreSession keeps a base directory that differs from the first pane" {
