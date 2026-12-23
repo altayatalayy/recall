@@ -73,6 +73,7 @@
             runtimeEnv = {
               inherit (packages) install uninstall;
               vm_dir = ./tests/vm;
+              settings = ./gnome-extension/settings.js;
               tmux = pkgs.lib.getExe pkgs.tmux;
             };
             text = builtins.readFile ./tests/vm/run.sh;

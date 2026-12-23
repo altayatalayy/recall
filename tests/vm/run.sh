@@ -76,7 +76,8 @@ if $refresh || [[ ! -f $desktop ]]; then
     mv "$tmp/disk" "$desktop"
 fi
 
-printf 'install=%q uninstall=%q tmux=%q nix_bin=%q\n' "${install:?}" "${uninstall:?}" "${tmux:?}" \
+printf 'install=%q uninstall=%q settings=%q tmux=%q nix_bin=%q\n' \
+    "${install:?}" "${uninstall:?}" "${settings:?}" "${tmux:?}" \
     "$(dirname "$(realpath "$(command -v nix)")")" >"$share/env"
 nix-store --query --requisites "$install" "$uninstall" >"$tmp/paths"
 xargs nix-store --dump-db <"$tmp/paths" >"$share/db"

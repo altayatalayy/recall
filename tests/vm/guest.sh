@@ -43,3 +43,16 @@ done
 [[ ! -e .local/bin/recall && ! -e .local/bin/recall-hotkey ]]
 [[ ! -e .local/share/gnome-shell/extensions/recall-focus@recall.local ]]
 [[ -s .local/share/recall/recall.db ]]
+
+# With a record file, uninstall removes the extension setting only if install added it.
+extensions() { gsettings get org.gnome.shell enabled-extensions; }
+[[ $(extensions) != *recall-focus* ]]
+gjs "${settings:?}" install "$HOME/record"
+[[ $(extensions) == *recall-focus* ]]
+gjs "$settings" uninstall "$HOME/record"
+[[ $(extensions) != *recall-focus* ]]
+rm record
+gjs "$settings" install
+gjs "$settings" install "$HOME/record"
+gjs "$settings" uninstall "$HOME/record"
+[[ ! -e record && $(extensions) == *recall-focus* ]]
