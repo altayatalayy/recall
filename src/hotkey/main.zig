@@ -33,6 +33,7 @@ pub fn main(init: std.process.Init) !void {
     const master = focus.masterFdFor(io, pid) catch |err| {
         const hint: []const u8 = switch (err) {
             error.NeedPtraceCap => cap_hint,
+            error.PidfdUnsupported => "hotkey: pidfd_getfd requires Linux 5.6+. Use recall select.",
             error.NoPtyMaster => "hotkey: the focused window is not a terminal",
             else => "hotkey: could not reach the focused terminal",
         };

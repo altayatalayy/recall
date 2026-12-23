@@ -10,7 +10,8 @@
 //! pty via `/dev/ptmx` and reach nothing.
 const std = @import("std");
 const linux = std.os.linux;
-const proc = @import("recall_shared").proc;
+const recall = @import("recall_shared");
+const proc = recall.proc;
 
 extern "c" fn ptsname_r(fd: c_int, buf: [*]u8, buflen: usize) c_int;
 
@@ -47,6 +48,10 @@ fn parsePid(reply: []const u8) !i64 {
 /// for the descriptor that points at `/dev/ptmx` and clones it with
 /// `pidfd_getfd`. Caller closes the returned fd.
 pub fn masterFdFor(io: std.Io, pid: i64) !i32 {
+    // Pin the process before scanning its descriptors so a reused PID cannot redirect input.
+    const pidfd = try recall.liveness.open(pid) orelse return error.FocusProcGone;
+    defer _ = linux.close(pidfd);
+
     var buf: [64]u8 = undefined;
     const fd_dir = try std.fmt.bufPrint(&buf, "/proc/{d}/fd", .{pid});
 
@@ -67,34 +72,20 @@ pub fn masterFdFor(io: std.Io, pid: i64) !i32 {
         const n = linux.readlinkat(linux.AT.FDCWD, link_path.ptr, &dst_buf, dst_buf.len);
         const sn: isize = @bitCast(n);
         if (sn <= 0) continue;
-        if (!std.mem.eql(u8, dst_buf[0..@intCast(sn)], "/dev/ptmx")) continue;
+        const path = dst_buf[0..@intCast(sn)];
+        if (!std.mem.eql(u8, path, "/dev/ptmx") and !std.mem.eql(u8, path, "/dev/pts/ptmx")) continue;
         target = std.fmt.parseInt(i32, entry.name, 10) catch continue;
         break;
     }
     const target_fd = target orelse return error.NoPtyMaster;
 
-    const pidfd = linux.pidfd_open(@intCast(pid), 0);
-    const pret: isize = @bitCast(pidfd);
-    if (pret < 0) return error.FocusProcGone;
-    const pfd: i32 = @intCast(pret);
-    defer _ = linux.close(pfd);
-
-    return pidfdGetfd(pfd, target_fd);
-}
-
-/// `pidfd_getfd(2)` (syscall 438): duplicate the descriptor `targetfd` that is
-/// open in the process referred to by `pfd`. Under `ptrace_scope=1` this needs
-/// `CAP_SYS_PTRACE` on the calling binary (`setcap cap_sys_ptrace+ep`).
-fn pidfdGetfd(pfd: i32, targetfd: i32) !i32 {
-    const rc = linux.syscall3(.pidfd_getfd, @intCast(pfd), @intCast(targetfd), 0);
-    const sret: isize = @bitCast(rc);
-    if (sret < 0) {
-        return switch (@as(linux.E, @fromBackingInt(@intCast(@as(usize, @intCast(-sret)))))) {
-            .PERM, .ACCES => error.NeedPtraceCap,
-            else => error.PidfdGetfdFailed,
-        };
-    }
-    return @intCast(sret);
+    const result = linux.syscall3(.pidfd_getfd, @intCast(pidfd), @intCast(target_fd), 0);
+    return switch (linux.errno(result)) {
+        .SUCCESS => @intCast(result),
+        .NOSYS => error.PidfdUnsupported,
+        .PERM, .ACCES => error.NeedPtraceCap,
+        else => error.PidfdGetfdFailed,
+    };
 }
 
 /// The pts path (e.g. `/dev/pts/4`) backing the master fd. Caller owns the slice.
